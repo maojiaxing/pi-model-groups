@@ -1,0 +1,730 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { ModelCircuitBreaker } from "../src/circuit-breaker.js";
+import { VIRTUAL_PROVIDER_API, createDefaultConfig } from "../src/config.js";
+import { createLocalEventStream } from "../src/event-stream.js";
+import { createGroupStreamRouter } from "../src/router.js";
+import type {
+  AssistantMessageEventLike,
+  AssistantMessageLike,
+  ModelGroupsConfig,
+  ModelLike,
+  ModelRegistryLike,
+  SimpleStreamOptionsLike,
+} from "../src/types.js";
+
+function makeModel(
+  provider: string,
+  id: string,
+  api: string,
+  reasoning = true,
+): ModelLike {
+  return {
+    id,
+    name: `${provider}/${id}`,
+    api,
+    provider,
+    reasoning,
+    input: ["text"],
+    cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000,
+    maxTokens: 8_192,
+  };
+}
+
+function makeAssistantMessage(
+  model: ModelLike,
+  text: string,
+  stopReason: "stop" | "error" | "aborted" = "stop",
+  errorMessage?: string,
+): AssistantMessageLike {
+  return {
+    role: "assistant",
+    content: text ? [{ type: "text", text }] : [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 10,
+      output: 20,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 30,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    ...(errorMessage ? { errorMessage } : {}),
+    timestamp: Date.now(),
+  };
+}
+
+async function collectEvents(stream: AsyncIterable<AssistantMessageEventLike>) {
+  const events: AssistantMessageEventLike[] = [];
+  for await (const ev of stream) {
+    events.push(ev);
+  }
+  return events;
+}
+
+describe("cross-protocol router & fallback safety boundaries", () => {
+  const anthropicModel = makeModel(
+    "anthropic",
+    "claude-sonnet-4-5",
+    "anthropic-messages",
+    true,
+  );
+  const openaiResponsesModel = makeModel(
+    "openai",
+    "gpt-5.2-codex",
+    "openai-responses",
+    true,
+  );
+  const openaiCompletionsModel = makeModel(
+    "openai",
+    "gpt-4.1-mini",
+    "openai-completions",
+    false,
+  );
+
+  const virtualCodingModel = makeModel("group", "coding", VIRTUAL_PROVIDER_API, true);
+
+  function buildConfig(): ModelGroupsConfig {
+    const cfg = createDefaultConfig();
+    cfg.defaults.circuitBreaker = {
+      failureThreshold: 2,
+      cooldownMs: 10_000,
+      decayStrategy: "half",
+    };
+    cfg.defaults.fallback = {
+      maxRetries: 0,
+      fallbackDelayMs: 0,
+      firstOutputTimeoutMs: 500,
+      ignorePatterns: ["\\b400\\b", "invalid_request_error"],
+      ignoreBehavior: { countCircuit: false, fallback: false },
+    };
+    cfg.groups = {
+      coding: {
+        id: "coding",
+        name: "Coding",
+        thinkingLevel: "medium",
+        models: [
+          "anthropic/claude-sonnet-4-5",
+          "openai/gpt-5.2-codex",
+          "openai/gpt-4.1-mini",
+        ],
+      },
+    };
+    return cfg;
+  }
+
+  function buildRegistry(models: ModelLike[], legacyOnly = false): ModelRegistryLike {
+    const base: ModelRegistryLike = {
+      find: (provider, id) =>
+        models.find((m) => m.provider === provider && m.id === id),
+      getAll: () => models,
+    };
+    if (legacyOnly) {
+      base.getApiKey = async (m) => `legacy-key-${m.provider}`;
+    } else {
+      base.getApiKeyAndHeaders = async (m) => ({
+        ok: true,
+        apiKey: `key-${m.provider}`,
+        headers: { "x-provider": m.provider },
+      });
+    }
+    return base;
+  }
+
+  it("transparently falls back across protocols before first output without duplicate start events", async () => {
+    const config = buildConfig();
+    const cb = new ModelCircuitBreaker();
+    const calls: Array<{ key: string; api: string; opts?: SimpleStreamOptionsLike }> = [];
+    const fallbacks: string[] = [];
+    const activeRoutes: string[] = [];
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () =>
+        buildRegistry([anthropicModel, openaiResponsesModel, openaiCompletionsModel]),
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      onFallback: (info) =>
+        fallbacks.push(`${info.fromModelKey}->${info.toModelKey}`),
+      onRouteActive: (info) => activeRoutes.push(info.modelKey),
+      streamSimple: (model, _ctx, opts) => {
+        calls.push({ key: `${model.provider}/${model.id}`, api: model.api, opts });
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          if (model.api === "anthropic-messages") {
+            // Emits pre-output start, then fails with 429 before any content delta
+            const partial = makeAssistantMessage(model, "", "stop");
+            s.push({ type: "start", partial });
+            const err = makeAssistantMessage(
+              model,
+              "",
+              "error",
+              "HTTP 429 Too Many Requests",
+            );
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          } else {
+            const partial = makeAssistantMessage(model, "", "stop");
+            s.push({ type: "start", partial });
+            s.push({ type: "text_start", contentIndex: 0, partial });
+            s.push({ type: "text_delta", contentIndex: 0, delta: "Hello from GPT!", partial });
+            const finalMsg = makeAssistantMessage(model, "Hello from GPT!", "stop");
+            s.push({ type: "done", reason: "stop", message: finalMsg });
+            s.end(finalMsg);
+          }
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] }, {
+      apiKey: "pi-model-groups-virtual-key",
+    });
+    const events = await collectEvents(stream);
+    const result = await stream.result();
+
+    // Verify cross-protocol fallback occurred inside the single request
+    assert.deepEqual(
+      calls.map((c) => `${c.key}@${c.api}`),
+      [
+        "anthropic/claude-sonnet-4-5@anthropic-messages",
+        "openai/gpt-5.2-codex@openai-responses",
+      ],
+    );
+    // Verify virtual key was replaced by real provider credentials & headers
+    assert.equal(calls[0]?.opts?.apiKey, "key-anthropic");
+    assert.equal(calls[1]?.opts?.apiKey, "key-openai");
+    assert.equal(calls[1]?.opts?.headers?.["x-provider"], "openai");
+
+    // Verify only ONE 'start' event reached downstream (failed attempt's buffered start was discarded)
+    assert.equal(events.filter((e) => e.type === "start").length, 1);
+    assert.equal(result.provider, "openai");
+    assert.equal(result.api, "openai-responses");
+    assert.equal(result.stopReason, "stop");
+    assert.deepEqual(fallbacks, ["anthropic/claude-sonnet-4-5->openai/gpt-5.2-codex"]);
+    assert.deepEqual(activeRoutes, ["openai/gpt-5.2-codex"]);
+
+    // Verify failure counted for anthropic and success reset openai
+    assert.equal(cb.getState("anthropic/claude-sonnet-4-5")?.consecutiveFailures, 1);
+    assert.equal(cb.getState("openai/gpt-5.2-codex")?.consecutiveFailures, 0);
+  });
+
+  it("strips unsupported reasoning option when falling back to a non-reasoning model", async () => {
+    const config = buildConfig();
+    config.groups.coding!.models = [
+      "anthropic/claude-sonnet-4-5",
+      "openai/gpt-4.1-mini",
+    ];
+    const receivedOpts: Array<{ model: string; reasoning?: string }> = [];
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiCompletionsModel], true),
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+      streamSimple: (model, _ctx, opts) => {
+        receivedOpts.push({ model: model.id, reasoning: opts?.reasoning });
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          if (model.id === "claude-sonnet-4-5") {
+            const err = makeAssistantMessage(model, "", "error", "503 Service Unavailable");
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          } else {
+            const done = makeAssistantMessage(model, "ok", "stop");
+            s.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: done });
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          }
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] }, { reasoning: "high" });
+    await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(result.stopReason, "stop");
+    assert.equal(receivedOpts[0]?.reasoning, "high");
+    assert.equal(receivedOpts[1]?.reasoning, undefined);
+  });
+
+  it("stops fallback immediately when error occurs mid-stream (text_delta, thinking_delta, toolcall_start)", async () => {
+    const cases: Array<{ name: string; outputEvent: (m: ModelLike) => AssistantMessageEventLike }> = [
+      {
+        name: "text_delta",
+        outputEvent: (m) => ({
+          type: "text_delta",
+          contentIndex: 0,
+          delta: "partial text",
+          partial: makeAssistantMessage(m, "partial text"),
+        }),
+      },
+      {
+        name: "thinking_delta",
+        outputEvent: (m) => ({
+          type: "thinking_delta",
+          contentIndex: 0,
+          delta: "thinking step",
+          partial: makeAssistantMessage(m, ""),
+        }),
+      },
+      {
+        name: "toolcall_start",
+        outputEvent: (m) => ({
+          type: "toolcall_start",
+          contentIndex: 0,
+          toolName: "read_file",
+          partial: makeAssistantMessage(m, ""),
+        }),
+      },
+    ];
+
+    for (const tc of cases) {
+      const config = buildConfig();
+      const cb = new ModelCircuitBreaker();
+      const attempted: string[] = [];
+
+      const router = createGroupStreamRouter({
+        getConfig: () => config,
+        getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+        circuitBreaker: cb,
+        createEventStream: createLocalEventStream,
+        streamSimple: (model) => {
+          attempted.push(`${model.provider}/${model.id}`);
+          const s = createLocalEventStream();
+          queueMicrotask(() => {
+            s.push({ type: "start", partial: makeAssistantMessage(model, "") });
+            s.push(tc.outputEvent(model));
+            const err = makeAssistantMessage(
+              model,
+              "",
+              "error",
+              `Stream disconnect after ${tc.name}`,
+            );
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          });
+          return s;
+        },
+      });
+
+      const stream = router(virtualCodingModel, { messages: [] });
+      await collectEvents(stream);
+      const result = await stream.result();
+
+      // MUST NOT switch to candidate 2!
+      assert.deepEqual(
+        attempted,
+        ["anthropic/claude-sonnet-4-5"],
+        `Should not fallback after ${tc.name}`,
+      );
+      assert.equal(result.stopReason, "error");
+      assert.equal(cb.getState("anthropic/claude-sonnet-4-5")?.consecutiveFailures, 1);
+    }
+  });
+
+  it("handles user abort without triggering fallback or circuit breaker failure", async () => {
+    const config = buildConfig();
+    const cb = new ModelCircuitBreaker();
+    const controller = new AbortController();
+    const attempted: string[] = [];
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model, _ctx, opts) => {
+        attempted.push(`${model.provider}/${model.id}`);
+        const s = createLocalEventStream();
+        opts?.signal?.addEventListener("abort", () => {
+          const aborted = makeAssistantMessage(model, "", "aborted", "User cancelled");
+          s.push({ type: "error", reason: "aborted", error: aborted });
+          s.end(aborted);
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] }, { signal: controller.signal });
+    setTimeout(() => controller.abort(), 15);
+    await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(result.stopReason, "aborted");
+    assert.deepEqual(attempted, ["anthropic/claude-sonnet-4-5"]);
+    assert.equal(cb.getState("anthropic/claude-sonnet-4-5"), undefined);
+  });
+
+  it("filters ignorePatterns (default: no circuit count & no fallback; configurable override)", async () => {
+    // 1. Default behavior: 400 invalid_request_error -> no fallback, no circuit failure
+    const configDefault = buildConfig();
+    const cbDefault = new ModelCircuitBreaker();
+    const attemptedDefault: string[] = [];
+
+    const routerDefault = createGroupStreamRouter({
+      getConfig: () => configDefault,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: cbDefault,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        attemptedDefault.push(`${model.provider}/${model.id}`);
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          const err = makeAssistantMessage(
+            model,
+            "",
+            "error",
+            "HTTP 400 invalid_request_error: bad tool schema",
+          );
+          s.push({ type: "error", reason: "error", error: err });
+          s.end(err);
+        });
+        return s;
+      },
+    });
+
+    const s1 = routerDefault(virtualCodingModel, { messages: [] });
+    await collectEvents(s1);
+    const r1 = await s1.result();
+    assert.equal(r1.stopReason, "error");
+    assert.deepEqual(attemptedDefault, ["anthropic/claude-sonnet-4-5"]);
+    assert.equal(cbDefault.getState("anthropic/claude-sonnet-4-5"), undefined);
+
+    // 2. Custom ignoreBehavior: { countCircuit: false, fallback: true }
+    const configCustom = buildConfig();
+    configCustom.defaults.fallback.ignoreBehavior = {
+      countCircuit: false,
+      fallback: true,
+    };
+    const cbCustom = new ModelCircuitBreaker();
+    const attemptedCustom: string[] = [];
+
+    const routerCustom = createGroupStreamRouter({
+      getConfig: () => configCustom,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: cbCustom,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        attemptedCustom.push(`${model.provider}/${model.id}`);
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(model, "", "error", "HTTP 400 invalid_request_error");
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          } else {
+            const done = makeAssistantMessage(model, "recovered", "stop");
+            s.push({ type: "text_delta", contentIndex: 0, delta: "recovered", partial: done });
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          }
+        });
+        return s;
+      },
+    });
+
+    const s2 = routerCustom(virtualCodingModel, { messages: [] });
+    await collectEvents(s2);
+    const r2 = await s2.result();
+    assert.equal(r2.stopReason, "stop");
+    assert.deepEqual(attemptedCustom, [
+      "anthropic/claude-sonnet-4-5",
+      "openai/gpt-5.2-codex",
+    ]);
+    assert.equal(cbCustom.getState("anthropic/claude-sonnet-4-5"), undefined);
+  });
+
+  it("triggers fallback on first-output timeout and counts failure in circuit breaker", async () => {
+    const config = buildConfig();
+    config.defaults.fallback.firstOutputTimeoutMs = 40;
+    const cb = new ModelCircuitBreaker();
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model, _ctx, opts) => {
+        const s = createLocalEventStream();
+        if (model.provider === "anthropic") {
+          // Hang until attempt signal aborts via firstOutputTimeoutMs
+          opts?.signal?.addEventListener("abort", () => {
+            const err = makeAssistantMessage(model, "", "aborted", "Timed out");
+            s.push({ type: "error", reason: "aborted", error: err });
+            s.end(err);
+          });
+        } else {
+          queueMicrotask(() => {
+            const done = makeAssistantMessage(model, "fast fallback", "stop");
+            s.push({ type: "text_delta", contentIndex: 0, delta: "fast fallback", partial: done });
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          });
+        }
+        return s;
+      },
+    });
+
+    const s = router(virtualCodingModel, { messages: [] });
+    await collectEvents(s);
+    const res = await s.result();
+
+    assert.equal(res.stopReason, "stop");
+    assert.equal(res.provider, "openai");
+    assert.equal(cb.getState("anthropic/claude-sonnet-4-5")?.consecutiveFailures, 1);
+  });
+
+  it("routes and falls back across protocols using bare model ID and regex selectors", async () => {
+    const config = buildConfig();
+    config.groups.coding!.models = [
+      "claude-sonnet-4-5", // bare model ID -> resolves to anthropic/claude-sonnet-4-5
+      "/^gpt-5\\./i", // regex -> resolves to openai/gpt-5.2-codex
+      "regex:mini$", // regex: prefix -> resolves to openai/gpt-4.1-mini
+    ];
+
+    const cb = new ModelCircuitBreaker();
+    const attempted: string[] = [];
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () =>
+        buildRegistry([anthropicModel, openaiResponsesModel, openaiCompletionsModel]),
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        attempted.push(`${model.provider}/${model.id}`);
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          if (model.id !== "gpt-4.1-mini") {
+            const err = makeAssistantMessage(model, "", "error", "HTTP 503 Unavailable");
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          } else {
+            const done = makeAssistantMessage(model, "matched via regex", "stop");
+            s.push({
+              type: "text_delta",
+              contentIndex: 0,
+              delta: "matched via regex",
+              partial: done,
+            });
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          }
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] });
+    await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.deepEqual(attempted, [
+      "anthropic/claude-sonnet-4-5",
+      "openai/gpt-5.2-codex",
+      "openai/gpt-4.1-mini",
+    ]);
+    assert.equal(result.stopReason, "stop");
+    assert.equal(result.model, "gpt-4.1-mini");
+    assert.equal(cb.getState("anthropic/claude-sonnet-4-5")?.consecutiveFailures, 1);
+    assert.equal(cb.getState("openai/gpt-5.2-codex")?.consecutiveFailures, 1);
+    assert.equal(cb.getState("openai/gpt-4.1-mini")?.consecutiveFailures, 0);
+  });
+
+  it("passes through the exact last upstream error when all invoked models in a group fail", async () => {
+    const config = buildConfig();
+    const cb = new ModelCircuitBreaker();
+    let allFailedCalled = 0;
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () =>
+        buildRegistry([anthropicModel, openaiResponsesModel, openaiCompletionsModel]),
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      onAllFailed: () => {
+        allFailedCalled += 1;
+      },
+      streamSimple: (model) => {
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          const messageByModel: Record<string, string> = {
+            "claude-sonnet-4-5": "HTTP 429 Anthropic rate limit",
+            "gpt-5.2-codex": "HTTP 503 OpenAI responses overloaded",
+            "gpt-4.1-mini": "HTTP 502 Bad Gateway from final fallback",
+          };
+          const err = makeAssistantMessage(
+            model,
+            "",
+            "error",
+            messageByModel[model.id] ?? "unknown",
+          );
+          s.push({ type: "error", reason: "error", error: err });
+          s.end(err);
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] });
+    const events = await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(allFailedCalled, 1);
+    assert.equal(result.stopReason, "error");
+    assert.equal(result.provider, "openai");
+    assert.equal(result.model, "gpt-4.1-mini");
+    assert.equal(result.api, "openai-completions");
+    assert.equal(result.errorMessage, "HTTP 502 Bad Gateway from final fallback");
+
+    const errorEvents = events.filter((e) => e.type === "error");
+    assert.equal(errorEvents.length, 1);
+  });
+
+  it("passes through thrown error of last failed call even if later candidates are skipped, and summarizes when zero calls occur", async () => {
+    const config = buildConfig();
+    config.groups.coding!.models = [
+      "anthropic/claude-sonnet-4-5",
+      "openai/gpt-5.2-codex",
+    ];
+    const cb = new ModelCircuitBreaker();
+    // Put second model in cooldown so only first is invoked
+    cb.recordFailure("openai/gpt-5.2-codex", "prev err", config.defaults.circuitBreaker);
+    cb.recordFailure("openai/gpt-5.2-codex", "prev err", config.defaults.circuitBreaker);
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      streamSimple: () => {
+        throw new Error("ECONNRESET: upstream socket closed");
+      },
+    });
+
+    // Attempt 1: anthropic throws (1/2), openai is skipped (cooldown) -> passthrough anthropic's error
+    const s1 = router(virtualCodingModel, { messages: [] });
+    await collectEvents(s1);
+    const r1 = await s1.result();
+    assert.equal(r1.stopReason, "error");
+    assert.equal(r1.provider, "anthropic");
+    assert.equal(r1.model, "claude-sonnet-4-5");
+    assert.equal(r1.errorMessage, "ECONNRESET: upstream socket closed");
+
+    // Attempt 2: anthropic throws (2/2 -> trips circuit) -> passthrough anthropic's error
+    const s2 = router(virtualCodingModel, { messages: [] });
+    await collectEvents(s2);
+    const r2 = await s2.result();
+    assert.equal(r2.errorMessage, "ECONNRESET: upstream socket closed");
+
+    // Attempt 3: BOTH models are now in cooldown (0 invocations) -> structured summary error
+    const s3 = router(virtualCodingModel, { messages: [] });
+    await collectEvents(s3);
+    const r3 = await s3.result();
+    assert.equal(r3.stopReason, "error");
+    assert.ok(r3.errorMessage?.includes("All candidate models in group"));
+    assert.ok(r3.errorMessage?.includes("[cooldown]"));
+  });
+
+  it("disables per-model retries by default and waits fallbackDelayMs (default 100ms) before next candidate", async () => {
+    const config = createDefaultConfig();
+    config.groups = {
+      coding: {
+        id: "coding",
+        name: "Coding",
+        models: ["anthropic/claude-sonnet-4-5", "openai/gpt-5.2-codex"],
+      },
+    };
+
+    const callTimestamps: Array<{
+      model: string;
+      at: number;
+      maxRetries?: number;
+      maxRetryDelayMs?: number;
+    }> = [];
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+      streamSimple: (model, _ctx, opts) => {
+        callTimestamps.push({
+          model: model.id,
+          at: Date.now(),
+          maxRetries: opts?.maxRetries,
+          maxRetryDelayMs: opts?.maxRetryDelayMs,
+        });
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(model, "", "error", "HTTP 429 rate limited");
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          } else {
+            const done = makeAssistantMessage(model, "ok after delay", "stop");
+            s.push({ type: "text_delta", contentIndex: 0, delta: "ok after delay", partial: done });
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          }
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] });
+    await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(result.stopReason, "stop");
+    assert.equal(callTimestamps.length, 2);
+    // Verify per-model retries are disabled by default (maxRetries: 0, maxRetryDelayMs: 0)
+    assert.equal(callTimestamps[0]?.maxRetries, 0);
+    assert.equal(callTimestamps[0]?.maxRetryDelayMs, 0);
+    assert.equal(callTimestamps[1]?.maxRetries, 0);
+    assert.equal(callTimestamps[1]?.maxRetryDelayMs, 0);
+    // Verify default 100ms interval elapsed between candidate 1 failure and candidate 2 invocation
+    const elapsedMs = callTimestamps[1]!.at - callTimestamps[0]!.at;
+    assert.ok(elapsedMs >= 85, `Expected >= 85ms delay between candidates, got ${elapsedMs}ms`);
+  });
+
+  it("cancels cleanly if caller aborts during fallbackDelayMs without invoking next candidate", async () => {
+    const config = buildConfig();
+    config.defaults.fallback.fallbackDelayMs = 200;
+    const controller = new AbortController();
+    const attempted: string[] = [];
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        attempted.push(model.id);
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          const err = makeAssistantMessage(model, "", "error", "HTTP 503");
+          s.push({ type: "error", reason: "error", error: err });
+          s.end(err);
+          // Abort while waiting during the 200ms fallback delay
+          setTimeout(() => controller.abort(), 30);
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] }, { signal: controller.signal });
+    await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(result.stopReason, "aborted");
+    assert.deepEqual(attempted, ["claude-sonnet-4-5"]);
+  });
+});

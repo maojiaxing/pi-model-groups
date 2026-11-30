@@ -1,0 +1,69 @@
+{
+  "provider": "group",
+  "watchDebounceMs": 300,
+  "showStatusBar": false,
+  "defaults": {
+    "thinkingLevel": "medium",
+    "circuitBreaker": {
+      "failureThreshold": 3,
+      "cooldownMs": 60000,
+      "decayStrategy": "half"
+    },
+    "fallback": {
+      "maxRetries": 0,
+      "fallbackDelayMs": 100,
+      "firstOutputTimeoutMs": 30000,
+      "ignorePatterns": [
+        "\\b400\\b",
+        "invalid_request_error",
+        "context_length_exceeded",
+        "bad request",
+        "invalid argument"
+      ],
+      "ignoreBehavior": {
+        "countCircuit": false,
+        "fallback": false
+      }
+    }
+  },
+  "groups": {
+    "coding": {
+      "name": "Coding (Cross-Protocol)",
+      "thinkingLevel": "medium",
+      "models": [
+        "anthropic/claude-sonnet-4-5",
+        "gpt-5.2-codex",
+        "/^claude-sonnet-4/i",
+        {
+          "pattern": "^gemini-2\\.5-pro",
+          "flags": "i",
+          "provider": "google"
+        }
+      ]
+    },
+    "reasoning": {
+      "name": "Deep Reasoning",
+      "thinkingLevel": "high",
+      "models": [
+        "claude-opus-4-5",
+        "regex:^o3(-mini)?$",
+        "google/gemini-2.5-pro"
+      ],
+      "capabilities": {
+        "reasoning": true
+      }
+    },
+    "fast-long": {
+      "name": "Fast & Long Context",
+      "thinkingLevel": "off",
+      "models": [
+        "/gemini-2\\.5-flash/i",
+        "gpt-4.1-mini",
+        "anthropic/claude-haiku-4-5"
+      ],
+      "capabilities": {
+        "contextWindow": 200000
+      }
+    }
+  }
+}

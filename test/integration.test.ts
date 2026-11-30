@@ -1,0 +1,294 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { createLocalEventStream } from "../src/event-stream.js";
+import { registerPiModelGroupsExtension } from "../src/index.js";
+import { STATUS_BAR_KEY } from "../src/status.js";
+import type {
+  AssistantMessageLike,
+  ExtensionAPILike,
+  ExtensionContextLike,
+  ModelLike,
+  ProviderConfigLike,
+  ThinkingLevel,
+} from "../src/types.js";
+
+function makeModel(provider: string, id: string, api: string): ModelLike {
+  return {
+    id,
+    name: `${provider}/${id}`,
+    api,
+    provider,
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 200_000,
+    maxTokens: 16_384,
+  };
+}
+
+function makeMessage(
+  model: ModelLike,
+  text: string,
+  stopReason: "stop" | "error" = "stop",
+  errorMessage?: string,
+): AssistantMessageLike {
+  return {
+    role: "assistant",
+    content: text ? [{ type: "text", text }] : [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 5,
+      output: 10,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    ...(errorMessage ? { errorMessage } : {}),
+    timestamp: Date.now(),
+  };
+}
+
+describe("pi-model-groups full extension integration", () => {
+  it("integrates /model registration, hot-reload, cross-group circuit sharing, cooldown re-entry, status bar & notifications", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-groups-int-"));
+    const configPath = path.join(dir, "model-groups.json");
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        provider: "group",
+        watchDebounceMs: 50,
+        showStatusBar: true,
+        defaults: {
+          thinkingLevel: "medium",
+          circuitBreaker: {
+            failureThreshold: 2,
+            cooldownMs: 10_000,
+            decayStrategy: "threshold-edge",
+          },
+          fallback: {
+            firstOutputTimeoutMs: 5_000,
+            ignorePatterns: ["\\b400\\b"],
+          },
+        },
+        groups: {
+          coding: {
+            name: "Coding",
+            thinkingLevel: "high",
+            models: ["anthropic/claude-sonnet-4-5", "openai/gpt-5.2-codex"],
+          },
+          reasoning: {
+            name: "Reasoning",
+            thinkingLevel: "xhigh",
+            models: ["anthropic/claude-sonnet-4-5", "google/gemini-2.5-pro"],
+          },
+        },
+      }),
+      "utf-8",
+    );
+
+    const anthropic = makeModel("anthropic", "claude-sonnet-4-5", "anthropic-messages");
+    const openai = makeModel("openai", "gpt-5.2-codex", "openai-responses");
+    const google = makeModel("google", "gemini-2.5-pro", "google-generative-ai");
+
+    const handlers = new Map<string, Array<(event: any, ctx: ExtensionContextLike) => unknown>>();
+    const registeredProviders = new Map<string, ProviderConfigLike>();
+    const thinkingHistory: ThinkingLevel[] = [];
+    const notifications: Array<{ message: string; type?: string }> = [];
+    const statusHistory: Array<string | undefined> = [];
+
+    const mockPi: ExtensionAPILike = {
+      on(event, handler) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      registerProvider(name, cfg) {
+        registeredProviders.set(name, cfg);
+      },
+      unregisterProvider(name) {
+        registeredProviders.delete(name);
+      },
+      setThinkingLevel(level) {
+        thinkingHistory.push(level);
+      },
+    };
+
+    const emitEvent = (name: string, event: any, ctx: ExtensionContextLike) => {
+      for (const fn of handlers.get(name) ?? []) {
+        fn(event, ctx);
+      }
+    };
+
+    let clock = 10_000_000;
+    let anthropicShouldFail = true;
+    const upstreamCalls: string[] = [];
+
+    const controller = registerPiModelGroupsExtension(mockPi, {
+      configPath,
+      now: () => clock,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        upstreamCalls.push(`${model.provider}/${model.id}`);
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic" && anthropicShouldFail) {
+            const err = makeMessage(model, "", "error", "HTTP 503 Overloaded");
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          } else {
+            const done = makeMessage(model, `reply from ${model.id}`, "stop");
+            s.push({ type: "text_delta", contentIndex: 0, delta: `reply from ${model.id}`, partial: done });
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          }
+        });
+        return s;
+      },
+    });
+
+    try {
+      // 1. Registered synchronously at startup (no custom slash commands)
+      const groupProvider = registeredProviders.get("group");
+      assert.ok(groupProvider);
+      assert.deepEqual(
+        groupProvider.models?.map((m) => m.id),
+        ["coding", "reasoning"],
+      );
+
+      const virtualCoding: ModelLike = {
+        ...groupProvider.models![0]!,
+        provider: "group",
+        api: groupProvider.api!,
+      };
+      const virtualReasoning: ModelLike = {
+        ...groupProvider.models![1]!,
+        provider: "group",
+        api: groupProvider.api!,
+      };
+
+      const ctx: ExtensionContextLike = {
+        hasUI: true,
+        model: virtualCoding,
+        modelRegistry: {
+          find: (p, id) =>
+            [anthropic, openai, google].find((m) => m.provider === p && m.id === id),
+          getAll: () => [anthropic, openai, google],
+          getApiKeyAndHeaders: async (m) => ({ ok: true, apiKey: `key-${m.provider}` }),
+        },
+        ui: {
+          notify: (message, type) => notifications.push({ message, type }),
+          setStatus: (key, text) => {
+            if (key === STATUS_BAR_KEY) statusHistory.push(text);
+          },
+        },
+      };
+
+      // 2. session_start aggregates capabilities, sets thinkingLevel, updates status bar
+      emitEvent("session_start", {}, ctx);
+      assert.equal(thinkingHistory.at(-1), "high");
+      assert.ok(statusHistory.at(-1)?.includes("◈ group/coding → ready (2)"));
+      assert.ok(statusHistory.at(-1)?.includes("open: 0"));
+
+      // 3. Request 1 on group/coding: anthropic fails (1/2) -> seamlessly falls back to openai
+      const s1 = registeredProviders.get("group")!.streamSimple!(virtualCoding, { messages: [] });
+      for await (const _ of s1) { /* drain */ }
+      const r1 = await s1.result();
+      assert.equal(r1.provider, "openai");
+      assert.ok(statusHistory.at(-1)?.includes("◈ group/coding → openai/gpt-5.2-codex"));
+      assert.ok(
+        notifications.some((n) =>
+          n.message.includes(
+            "◈ model-groups · coding: anthropic/claude-sonnet-4-5 (HTTP 503 Overloaded) → openai/gpt-5.2-codex",
+          ),
+        ),
+      );
+
+      // 4. Request 2 on group/coding: anthropic fails (2/2) -> TRIPS CIRCUIT!
+      const s2 = registeredProviders.get("group")!.streamSimple!(virtualCoding, { messages: [] });
+      for await (const _ of s2) { /* drain */ }
+      assert.equal((await s2.result()).provider, "openai");
+      assert.ok(statusHistory.at(-1)?.includes("open: 1"));
+      assert.ok(
+        notifications.some(
+          (n) =>
+            n.type === "warning" &&
+            n.message.includes("◈ model-groups · circuit open: anthropic/claude-sonnet-4-5"),
+        ),
+      );
+
+      // 5. Switch to group/reasoning: shares global circuit state -> skips anthropic directly!
+      ctx.model = virtualReasoning;
+      emitEvent("model_select", { model: virtualReasoning }, ctx);
+      assert.equal(thinkingHistory.at(-1), "xhigh");
+
+      const callsBefore = upstreamCalls.length;
+      const s3 = registeredProviders.get("group")!.streamSimple!(virtualReasoning, { messages: [] });
+      for await (const _ of s3) { /* drain */ }
+      const r3 = await s3.result();
+      assert.equal(r3.provider, "google");
+      // Confirm anthropic was NOT called at all during cooldown
+      assert.deepEqual(upstreamCalls.slice(callsBefore), ["google/gemini-2.5-pro"]);
+
+      // 6. Cooldown expires (no probe sent!), anthropic recovers and re-enters active pool
+      clock += 10_000;
+      anthropicShouldFail = false;
+      const callsBeforeRecovery = upstreamCalls.length;
+      const s4 = registeredProviders.get("group")!.streamSimple!(virtualReasoning, { messages: [] });
+      for await (const _ of s4) { /* drain */ }
+      const r4 = await s4.result();
+      assert.equal(r4.provider, "anthropic");
+      assert.deepEqual(upstreamCalls.slice(callsBeforeRecovery), [
+        "anthropic/claude-sonnet-4-5",
+      ]);
+      assert.ok(statusHistory.at(-1)?.includes("◈ group/reasoning → anthropic/claude-sonnet-4-5"));
+      assert.ok(statusHistory.at(-1)?.includes("open: 0"));
+      assert.equal(
+        controller.getCircuitBreaker().getState("anthropic/claude-sonnet-4-5")?.consecutiveFailures,
+        0,
+      );
+
+      // 7. Hot-reload config file adds a new group without any slash command
+      fs.writeFileSync(
+        configPath,
+        JSON.stringify({
+          provider: "group",
+          watchDebounceMs: 50,
+          groups: {
+            coding: { models: ["anthropic/claude-sonnet-4-5"] },
+            "hot-added": { models: ["openai/gpt-5.2-codex"] },
+          },
+        }),
+        "utf-8",
+      );
+      await new Promise((r) => setTimeout(r, 180));
+      assert.deepEqual(
+        registeredProviders.get("group")?.models?.map((m) => m.id),
+        ["coding", "hot-added"],
+      );
+      assert.ok(
+        notifications.some((n) => n.message.includes("◈ model-groups · reloaded group")),
+      );
+      // Hot-reloaded config omits showStatusBar (default: false) -> footer status bar is hidden
+      assert.equal(statusHistory.at(-1), undefined);
+
+      // 8. Switching to a non-group model clears the status bar
+      ctx.model = anthropic;
+      emitEvent("model_select", { model: anthropic }, ctx);
+      assert.equal(statusHistory.at(-1), undefined);
+
+      // 9. Clean shutdown
+      emitEvent("session_shutdown", {}, ctx);
+    } finally {
+      controller.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
