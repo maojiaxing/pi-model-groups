@@ -28,6 +28,7 @@ const VALID_THINKING_LEVELS = new Set<ThinkingLevel>([
   "medium",
   "high",
   "xhigh",
+  "max",
 ]);
 
 const VALID_DECAY_STRATEGIES = new Set<DecayStrategy>([

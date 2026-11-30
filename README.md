@@ -132,7 +132,7 @@ cp model-groups.example.json ~/.pi/agent/model-groups.json
 | `provider` | `string` | `"group"` | 虚拟 Provider 名称，注册为 `<provider>/<groupId>` |
 | `watchDebounceMs` | `number` | `300` | 配置文件热更新防抖时间（ms） |
 | `showStatusBar` | `boolean` | `false` | 是否在 footer 下方展示当前命中模型与熔断计数（默认隐藏，可随时设为 `true` 热重载开启） |
-| `defaults.thinkingLevel` | `ThinkingLevel` | `"medium"` | 默认思考深度（`off` / `minimal` / `low` / `medium` / `high` / `xhigh`） |
+| `defaults.thinkingLevel` | `ThinkingLevel` | `"medium"` | 默认思考深度（`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`） |
 | `defaults.circuitBreaker.failureThreshold` | `number` | `3` | 连续失败触发熔断的阈值 |
 | `defaults.circuitBreaker.cooldownMs` | `number` | `60000` | 熔断跳过冷却时长（ms） |
 | `defaults.circuitBreaker.decayStrategy` | `"half" \| "threshold-edge" \| "reset"` | `"half"` | 冷却到期重回活跃列时的失败计数衰减策略：`half`（减半缓冲）/ `threshold-edge`（保持 `threshold - 1`，再错一次立即重开）/ `reset`（完全清零） |
