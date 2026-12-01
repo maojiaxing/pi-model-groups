@@ -476,4 +476,251 @@ describe("pi-model-groups full extension integration", () => {
     }
     assert.equal(registeredProviders.size, 0);
   });
+
+  it("keeps parent routing, circuit breaker, and UI working when in-process subagents (pi-tachikoma) share ModelRuntime and close", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-groups-subagent-"));
+    const configPath = path.join(dir, "model-groups.json");
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        provider: "pokemon",
+        watchDebounceMs: 50,
+        showStatusBar: true,
+        defaults: {
+          circuitBreaker: { failureThreshold: 1, cooldownMs: 60_000 },
+        },
+        groups: {
+          pichu: {
+            name: "Pichu",
+            models: ["anthropic/claude-sonnet-4-5", "openai/gpt-5.2-codex"],
+          },
+          raichu: {
+            name: "Raichu",
+            models: ["anthropic/claude-sonnet-4-5", "openai/gpt-5.2-codex"],
+          },
+        },
+      }),
+      "utf-8",
+    );
+
+    const anthropic = makeModel("anthropic", "claude-sonnet-4-5", "anthropic-messages");
+    const openai = makeModel("openai", "gpt-5.2-codex", "openai-responses");
+
+    // Shared ModelRuntime backing parent + in-process child sessions (matches pi-tachikoma session-factory.ts)
+    const sharedModelRuntime = { id: "parent-model-runtime" };
+    const sharedProviders = new Map<string, ProviderConfigLike>();
+
+    const makeSessionHost = (options: { hasUI: boolean }) => {
+      let stale = false;
+      const staleErr =
+        "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
+      const assertActive = () => {
+        if (stale) throw new Error(staleErr);
+      };
+
+      const handlers = new Map<string, Array<(event: any, ctx: ExtensionContextLike) => unknown>>();
+      const statusHistory: Array<string | undefined> = [];
+      const notifications: Array<{ message: string; type?: string }> = [];
+
+      const pi: ExtensionAPILike = {
+        on(event, handler) {
+          assertActive();
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
+        registerProvider(name, cfg) {
+          assertActive();
+          sharedProviders.set(name, cfg);
+        },
+        unregisterProvider(name) {
+          assertActive();
+          sharedProviders.delete(name);
+        },
+      };
+
+      const registry = {
+        runtime: sharedModelRuntime,
+        find: (p: string, id: string) =>
+          [anthropic, openai].find((m) => m.provider === p && m.id === id),
+        getAll: () => [anthropic, openai],
+        getApiKeyAndHeaders: async (m: ModelLike) => ({
+          ok: true as const,
+          apiKey: `key-${m.provider}`,
+        }),
+      } as ModelRegistryLike & { runtime: object };
+
+      let activeModel: ModelLike | undefined;
+      const ctx: ExtensionContextLike = {
+        get hasUI() {
+          assertActive();
+          return options.hasUI;
+        },
+        get model() {
+          assertActive();
+          return activeModel;
+        },
+        get modelRegistry() {
+          assertActive();
+          return registry;
+        },
+        get ui() {
+          assertActive();
+          return options.hasUI
+            ? {
+                notify: (message: string, type?: string) => {
+                  assertActive();
+                  notifications.push({ message, type });
+                },
+                setStatus: (key: string, text: string | undefined) => {
+                  assertActive();
+                  if (key === STATUS_BAR_KEY) statusHistory.push(text);
+                },
+              }
+            : undefined;
+        },
+      };
+
+      return {
+        pi,
+        ctx,
+        statusHistory,
+        notifications,
+        setModel: (m: ModelLike | undefined) => {
+          activeModel = m;
+        },
+        emit: (name: string, event: any = {}) => {
+          for (const fn of handlers.get(name) ?? []) {
+            fn(event, ctx);
+          }
+        },
+        invalidate: () => {
+          stale = true;
+        },
+      };
+    };
+
+    let failAnthropic = false;
+    const upstreamCalls: string[] = [];
+    const mockStreamSimple = (model: ModelLike) => {
+      upstreamCalls.push(`${model.provider}/${model.id}`);
+      const s = createLocalEventStream();
+      queueMicrotask(() => {
+        if (model.provider === "anthropic" && failAnthropic) {
+          const err = makeMessage(model, "", "error", "HTTP 503 Overloaded");
+          s.push({ type: "error", reason: "error", error: err });
+          s.end(err);
+        } else {
+          const done = makeMessage(model, `reply from ${model.id}`, "stop");
+          s.push({ type: "text_delta", contentIndex: 0, delta: `reply from ${model.id}`, partial: done });
+          s.push({ type: "done", reason: "stop", message: done });
+          s.end(done);
+        }
+      });
+      return s;
+    };
+
+    const parent = makeSessionHost({ hasUI: true });
+    const child1 = makeSessionHost({ hasUI: false });
+    const child2 = makeSessionHost({ hasUI: false });
+
+    const parentCtrl = registerPiModelGroupsExtension(parent.pi, {
+      configPath,
+      enableWatcher: false,
+      createEventStream: createLocalEventStream,
+      streamSimple: mockStreamSimple,
+    });
+
+    try {
+      const pichuModel: ModelLike = {
+        ...sharedProviders.get("pokemon")!.models!.find((m) => m.id === "pichu")!,
+        provider: "pokemon",
+        api: sharedProviders.get("pokemon")!.api!,
+      };
+      const raichuModel: ModelLike = {
+        ...sharedProviders.get("pokemon")!.models!.find((m) => m.id === "raichu")!,
+        provider: "pokemon",
+        api: sharedProviders.get("pokemon")!.api!,
+      };
+
+      // 1. Parent starts session with pokemon/pichu
+      parent.setModel(pichuModel);
+      parent.emit("session_start");
+      assert.ok(parent.statusHistory.at(-1)?.includes("◈ pokemon/pichu → ready (2)"));
+
+      // 2. Child #1 loads on the shared ModelRuntime (overwrites "pokemon" provider during load)
+      registerPiModelGroupsExtension(child1.pi, {
+        configPath,
+        enableWatcher: false,
+        createEventStream: createLocalEventStream,
+        streamSimple: mockStreamSimple,
+      });
+
+      // Even before child1's session_start runs, parent requests still succeed via live hub fallback
+      const sPreStart = sharedProviders.get("pokemon")!.streamSimple!(pichuModel, { messages: [] });
+      for await (const _ of sPreStart) { /* drain */ }
+      assert.equal((await sPreStart.result()).stopReason, "stop");
+
+      // 3. Child #1 binds extensions (session_start with hasUI: false and a different model)
+      child1.setModel(raichuModel);
+      child1.emit("session_start");
+
+      // Child #1 triggers an anthropic failure -> falls back to openai & trips shared circuit breaker
+      failAnthropic = true;
+      const sChild = sharedProviders.get("pokemon")!.streamSimple!(raichuModel, { messages: [] });
+      for await (const _ of sChild) { /* drain */ }
+      const rChild = await sChild.result();
+      assert.equal(rChild.stopReason, "stop");
+      assert.equal(rChild.provider, "openai");
+
+      // 4. Child #1 finishes: pi-tachikoma closeChildSession disposes child WITHOUT emitting session_shutdown
+      child1.invalidate();
+
+      // 5. Parent continues chatting on pokemon/pichu after child1 was invalidated:
+      //    - MUST NOT throw stale ctx or fail with "modelRegistry is unavailable"
+      //    - MUST respect shared circuit breaker tripped by child1 (skips anthropic directly)
+      //    - MUST still render parent's own model (pokemon/pichu) in parent's status bar
+      const callsBeforeParent = upstreamCalls.length;
+      const sParentAfterChild1 = sharedProviders.get("pokemon")!.streamSimple!(pichuModel, {
+        messages: [],
+      });
+      for await (const _ of sParentAfterChild1) { /* drain */ }
+      const rParentAfterChild1 = await sParentAfterChild1.result();
+      assert.equal(rParentAfterChild1.stopReason, "stop");
+      assert.equal(rParentAfterChild1.provider, "openai");
+      assert.deepEqual(upstreamCalls.slice(callsBeforeParent), ["openai/gpt-5.2-codex"]);
+      assert.ok(
+        parent.statusHistory.at(-1)?.includes("◈ pokemon/pichu → openai/gpt-5.2-codex"),
+        `Expected parent status bar to show pokemon/pichu, got: ${parent.statusHistory.at(-1)}`,
+      );
+
+      // 6. Child #2 starts AND emits session_shutdown when closing:
+      //    MUST NOT unregister "pokemon" from the shared ModelRuntime while parent is alive
+      registerPiModelGroupsExtension(child2.pi, {
+        configPath,
+        enableWatcher: false,
+        createEventStream: createLocalEventStream,
+        streamSimple: mockStreamSimple,
+      });
+      child2.setModel(raichuModel);
+      child2.emit("session_start");
+      child2.emit("session_shutdown");
+      child2.invalidate();
+
+      assert.equal(sharedProviders.has("pokemon"), true);
+      const sParentAfterChild2 = sharedProviders.get("pokemon")!.streamSimple!(pichuModel, {
+        messages: [],
+      });
+      for await (const _ of sParentAfterChild2) { /* drain */ }
+      assert.equal((await sParentAfterChild2.result()).stopReason, "stop");
+
+      // 7. When parent finally shuts down, no live bindings remain -> provider is cleanly unregistered
+      parent.emit("session_shutdown");
+      assert.equal(sharedProviders.has("pokemon"), false);
+    } finally {
+      parentCtrl.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

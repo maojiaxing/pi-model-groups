@@ -52,8 +52,9 @@ export interface CandidateDiagnostic {
 
 export interface GroupRouterDeps {
   getConfig: () => ModelGroupsConfig;
-  getRegistry: () => ModelRegistryLike | undefined;
+  getRegistry: (providerName?: string) => ModelRegistryLike | undefined;
   circuitBreaker: ModelCircuitBreaker;
+  getCircuitBreaker?: () => ModelCircuitBreaker;
   streamSimple?: StreamSimpleFn;
   createEventStream?: CreateEventStreamFn;
   onRouteActive?: (info: RouteActiveInfo) => void;
@@ -242,7 +243,7 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
           return;
         }
 
-        const registry = deps.getRegistry();
+        const registry = deps.getRegistry(virtualModel.provider);
         if (!registry) {
           const msg = createErrorAssistantMessage(
             virtualModel,
@@ -253,6 +254,8 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
           outer.end(msg);
           return;
         }
+
+        const circuitBreaker = deps.getCircuitBreaker?.() ?? deps.circuitBreaker;
 
         // Resolve real streamSimple function (injected for tests, or from @earendil-works/pi-ai)
         let realStreamSimple = deps.streamSimple ?? getCachedPiAiRuntime()?.streamSimple;
@@ -309,7 +312,7 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
         const { modelKey: candidateKey, model: realModel } = resolvedCandidate;
 
         // 1. Check circuit breaker (cooldown expiry returns model directly to active list without probing)
-        const availability = deps.circuitBreaker.checkAvailability(
+        const availability = circuitBreaker.checkAvailability(
           candidateKey,
           cbPolicy,
         );
@@ -484,7 +487,7 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
           });
 
           if (classification.countCircuit) {
-            const failRes = deps.circuitBreaker.recordFailure(
+            const failRes = circuitBreaker.recordFailure(
               candidateKey,
               classification.message,
               cbPolicy,
@@ -584,7 +587,7 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
                   ? (event.message as AssistantMessageLike)
                   : undefined;
               outer.end(finalMsg);
-              deps.circuitBreaker.recordSuccess(candidateKey);
+              circuitBreaker.recordSuccess(candidateKey);
               return;
             }
 
@@ -645,7 +648,7 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
                 message: finalResult,
               });
               outer.end(finalResult);
-              deps.circuitBreaker.recordSuccess(candidateKey);
+              circuitBreaker.recordSuccess(candidateKey);
               return;
             }
           }
