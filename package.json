@@ -12,9 +12,15 @@
     "circuit-breaker",
     "fallback"
   ],
+  "files": [
+    "extensions",
+    "src",
+    "model-groups.example.json",
+    "README.md"
+  ],
   "pi": {
     "extensions": [
-      "./src/index.ts"
+      "./extensions/model-groups.ts"
     ]
   },
   "scripts": {

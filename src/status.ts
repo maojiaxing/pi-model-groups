@@ -1,5 +1,11 @@
 import { resolveGroupCandidates } from "./capabilities.js";
-import type { ExtensionContextLike, ModelGroupsConfig, ModelLike } from "./types.js";
+import type {
+  ExtensionContextLike,
+  ExtensionUIContextLike,
+  ModelGroupsConfig,
+  ModelLike,
+  ModelRegistryLike,
+} from "./types.js";
 
 export const STATUS_BAR_KEY = "pi-model-groups";
 export const NOTIFY_SOURCE_BADGE = "◈ model-groups";
@@ -11,10 +17,27 @@ export interface StatusRenderInput {
   openCircuitCount: number;
 }
 
-function hasUI(ctx: ExtensionContextLike | undefined): ctx is ExtensionContextLike & {
-  ui: NonNullable<ExtensionContextLike["ui"]>;
-} {
-  return Boolean(ctx && ctx.hasUI !== false && ctx.ui);
+function getSafeUI(
+  ctx: ExtensionContextLike | undefined,
+): ExtensionUIContextLike | undefined {
+  if (!ctx) return undefined;
+  try {
+    if (ctx.hasUI === false) return undefined;
+    return ctx.ui;
+  } catch {
+    return undefined;
+  }
+}
+
+function getSafeModelRegistry(
+  ctx: ExtensionContextLike | undefined,
+): ModelRegistryLike | undefined {
+  if (!ctx) return undefined;
+  try {
+    return ctx.modelRegistry;
+  } catch {
+    return undefined;
+  }
 }
 
 export function formatStatusText(
@@ -33,8 +56,9 @@ export function formatStatusText(
   if (routed) {
     targetLabel = routed;
   } else if (group) {
-    const resolvedCount = ctx?.modelRegistry
-      ? resolveGroupCandidates(group, config, ctx.modelRegistry).candidates.length
+    const registry = getSafeModelRegistry(ctx);
+    const resolvedCount = registry
+      ? resolveGroupCandidates(group, config, registry).candidates.length
       : group.models.length;
     targetLabel = `ready (${resolvedCount})`;
   }
@@ -42,7 +66,7 @@ export function formatStatusText(
   const baseText = `◈ ${config.provider}/${groupId} → ${targetLabel}`;
   const circuitText = `open: ${openCircuitCount}`;
 
-  const theme = ctx?.ui?.theme;
+  const theme = getSafeUI(ctx)?.theme;
   if (theme) {
     const styledBase = theme.fg("accent", baseText);
     const styledCircuit =
@@ -59,31 +83,51 @@ export function updateStatusBar(
   ctx: ExtensionContextLike | undefined,
   input: StatusRenderInput,
 ): void {
-  if (!hasUI(ctx)) return;
-  const text = formatStatusText(input, ctx);
-  ctx.ui.setStatus(STATUS_BAR_KEY, text);
+  const ui = getSafeUI(ctx);
+  if (!ui) return;
+  try {
+    const text = formatStatusText(input, ctx);
+    ui.setStatus(STATUS_BAR_KEY, text);
+  } catch {
+    // Ignore stale ExtensionContext errors after session replacement or reload
+  }
 }
 
 export function notifyInfo(
   ctx: ExtensionContextLike | undefined,
   message: string,
 ): void {
-  if (!hasUI(ctx)) return;
-  ctx.ui.notify(`${NOTIFY_SOURCE_BADGE} · ${message}`, "info");
+  const ui = getSafeUI(ctx);
+  if (!ui) return;
+  try {
+    ui.notify(`${NOTIFY_SOURCE_BADGE} · ${message}`, "info");
+  } catch {
+    // Ignore stale ExtensionContext errors after session replacement or reload
+  }
 }
 
 export function notifyWarn(
   ctx: ExtensionContextLike | undefined,
   message: string,
 ): void {
-  if (!hasUI(ctx)) return;
-  ctx.ui.notify(`${NOTIFY_SOURCE_BADGE} · ${message}`, "warning");
+  const ui = getSafeUI(ctx);
+  if (!ui) return;
+  try {
+    ui.notify(`${NOTIFY_SOURCE_BADGE} · ${message}`, "warning");
+  } catch {
+    // Ignore stale ExtensionContext errors after session replacement or reload
+  }
 }
 
 export function notifyError(
   ctx: ExtensionContextLike | undefined,
   message: string,
 ): void {
-  if (!hasUI(ctx)) return;
-  ctx.ui.notify(`${NOTIFY_SOURCE_BADGE} · ${message}`, "error");
+  const ui = getSafeUI(ctx);
+  if (!ui) return;
+  try {
+    ui.notify(`${NOTIFY_SOURCE_BADGE} · ${message}`, "error");
+  } catch {
+    // Ignore stale ExtensionContext errors after session replacement or reload
+  }
 }

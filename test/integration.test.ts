@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import modelGroupsExtension from "../extensions/model-groups.js";
 import { createLocalEventStream } from "../src/event-stream.js";
 import { registerPiModelGroupsExtension } from "../src/index.js";
 import { STATUS_BAR_KEY } from "../src/status.js";
@@ -11,6 +12,7 @@ import type {
   ExtensionAPILike,
   ExtensionContextLike,
   ModelLike,
+  ModelRegistryLike,
   ProviderConfigLike,
   ThinkingLevel,
 } from "../src/types.js";
@@ -284,11 +286,194 @@ describe("pi-model-groups full extension integration", () => {
       emitEvent("model_select", { model: anthropic }, ctx);
       assert.equal(statusHistory.at(-1), undefined);
 
-      // 9. Clean shutdown
+      // 9. Clean shutdown unregisters provider and stops timers/watcher
       emitEvent("session_shutdown", {}, ctx);
+      assert.equal(registeredProviders.has("group"), false);
     } finally {
       controller.dispose();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("handles stale ExtensionContext and stale ExtensionAPI after session replacement or reload without uncaught exceptions", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-groups-stale-"));
+    const configPath = path.join(dir, "model-groups.json");
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        provider: "group",
+        watchDebounceMs: 30,
+        showStatusBar: true,
+        groups: {
+          coding: {
+            name: "Coding",
+            models: ["anthropic/claude-sonnet-4-5", "openai/gpt-5.2-codex"],
+          },
+        },
+      }),
+      "utf-8",
+    );
+
+    const anthropic = makeModel("anthropic", "claude-sonnet-4-5", "anthropic-messages");
+    const openai = makeModel("openai", "gpt-5.2-codex", "openai-responses");
+
+    const staleErrorMessage =
+      "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
+
+    let stale = false;
+    const assertActive = () => {
+      if (stale) {
+        throw new Error(staleErrorMessage);
+      }
+    };
+
+    const handlers = new Map<string, Array<(event: any, ctx: ExtensionContextLike) => unknown>>();
+    const registeredProviders = new Map<string, ProviderConfigLike>();
+
+    const mockPi: ExtensionAPILike = {
+      on(event, handler) {
+        assertActive();
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      registerProvider(name, cfg) {
+        assertActive();
+        registeredProviders.set(name, cfg);
+      },
+      unregisterProvider(name) {
+        assertActive();
+        registeredProviders.delete(name);
+      },
+      setThinkingLevel() {
+        assertActive();
+      },
+    };
+
+    const emitEvent = (name: string, event: any, ctx: ExtensionContextLike) => {
+      for (const fn of handlers.get(name) ?? []) {
+        fn(event, ctx);
+      }
+    };
+
+    const registry: ModelRegistryLike = {
+      find: (p, id) =>
+        [anthropic, openai].find((m) => m.provider === p && m.id === id),
+      getAll: () => [anthropic, openai],
+      getApiKeyAndHeaders: async (m) => ({ ok: true, apiKey: `key-${m.provider}` }),
+    };
+
+    let currentModel: ModelLike | undefined;
+    const guardedCtx: ExtensionContextLike = {
+      get hasUI() {
+        assertActive();
+        return true;
+      },
+      get model() {
+        assertActive();
+        return currentModel;
+      },
+      get modelRegistry() {
+        assertActive();
+        return registry;
+      },
+      get ui() {
+        assertActive();
+        return {
+          notify: () => assertActive(),
+          setStatus: () => assertActive(),
+        };
+      },
+    };
+
+    const controller = registerPiModelGroupsExtension(mockPi, {
+      configPath,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          const done = makeMessage(model, "ok", "stop");
+          s.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: done });
+          s.push({ type: "done", reason: "stop", message: done });
+          s.end(done);
+        });
+        return s;
+      },
+    });
+
+    try {
+      const initialProvider = registeredProviders.get("group");
+      assert.ok(initialProvider?.streamSimple);
+      const virtualCoding: ModelLike = {
+        ...initialProvider.models![0]!,
+        provider: "group",
+        api: initialProvider.api!,
+      };
+      currentModel = virtualCoding;
+
+      emitEvent("session_start", {}, guardedCtx);
+      const activeStreamSimple = registeredProviders.get("group")!.streamSimple!;
+
+      // Case 1: Runner invalidated directly (without session_shutdown)
+      stale = true;
+
+      // Calling streamSimple on the captured provider must NOT throw or reject unhandled
+      const s1 = activeStreamSimple(virtualCoding, { messages: [] });
+      for await (const _ of s1) { /* drain */ }
+      const r1 = await s1.result();
+      assert.equal(r1.stopReason, "error");
+      assert.ok(r1.errorMessage?.includes("modelRegistry is unavailable"));
+
+      // Already-aborted request returns aborted cleanly
+      const abortCtrl = new AbortController();
+      abortCtrl.abort();
+      const s2 = activeStreamSimple(
+        virtualCoding,
+        { messages: [] },
+        { signal: abortCtrl.signal },
+      );
+      for await (const _ of s2) { /* drain */ }
+      const r2 = await s2.result();
+      assert.equal(r2.stopReason, "aborted");
+
+      // Config reload / watcher after stale must not throw uncaught exception
+      assert.doesNotThrow(() => controller.reloadNow());
+      assert.doesNotThrow(() => emitEvent("session_shutdown", {}, guardedCtx));
+    } finally {
+      controller.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exposes the Pi extension entrypoint via extensions/model-groups.ts", () => {
+    const registeredProviders = new Map<string, ProviderConfigLike>();
+    const handlers = new Map<string, Array<(event: any, ctx: ExtensionContextLike) => unknown>>();
+
+    const mockPi: ExtensionAPILike = {
+      on(event, handler) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      registerProvider(name, cfg) {
+        registeredProviders.set(name, cfg);
+      },
+      unregisterProvider(name) {
+        registeredProviders.delete(name);
+      },
+    };
+
+    modelGroupsExtension(mockPi);
+
+    assert.equal(registeredProviders.size, 1);
+    assert.ok(handlers.has("session_start"));
+    assert.ok(handlers.has("session_shutdown"));
+
+    // Cleanly tear down via session_shutdown
+    for (const fn of handlers.get("session_shutdown") ?? []) {
+      fn({}, {} as ExtensionContextLike);
+    }
+    assert.equal(registeredProviders.size, 0);
   });
 });

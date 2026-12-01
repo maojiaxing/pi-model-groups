@@ -24,6 +24,7 @@ import type {
   ExtensionContextLike,
   ModelGroupsConfig,
   ModelLike,
+  ModelRegistryLike,
   ProviderConfigLike,
   StreamSimpleFn,
 } from "./types.js";
@@ -48,6 +49,16 @@ function truncateReason(reason: string, maxLen = 64): string {
   const oneLine = reason.replace(/\s+/g, " ").trim();
   if (oneLine.length <= maxLen) return oneLine;
   return `${oneLine.slice(0, maxLen - 3)}...`;
+}
+
+function isStaleExtensionError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes("extension ctx is stale") ||
+    msg.includes("api is no longer active") ||
+    msg.includes("session replacement or reload")
+  );
 }
 
 /**
@@ -75,9 +86,44 @@ export function registerPiModelGroupsExtension(
   let activeModelOverride: ModelLike | undefined;
   let watcher: ConfigWatcher | null = null;
   let expiryRefreshTimer: NodeJS.Timeout | null = null;
+  let isDisposed = false;
+  let providerRegistered = false;
+
+  const clearCapturedContext = () => {
+    latestCtx = undefined;
+  };
+
+  const readFromCtx = <T>(
+    reader: (ctx: ExtensionContextLike) => T,
+  ): T | undefined => {
+    if (isDisposed || !latestCtx) return undefined;
+    try {
+      return reader(latestCtx);
+    } catch {
+      // Captured ExtensionContext was invalidated after session replacement or reload
+      clearCapturedContext();
+      return undefined;
+    }
+  };
+
+  const runWithActiveCtx = (fn: (ctx: ExtensionContextLike) => void): boolean => {
+    if (isDisposed || !latestCtx) return false;
+    try {
+      // Probe ctx liveness (ExtensionRunner.assertActive() guards every getter)
+      void latestCtx.hasUI;
+      fn(latestCtx);
+      return true;
+    } catch {
+      clearCapturedContext();
+      return false;
+    }
+  };
+
+  const getModelRegistry = (): ModelRegistryLike | undefined =>
+    readFromCtx((ctx) => ctx.modelRegistry);
 
   const getActiveModel = (): ModelLike | undefined =>
-    activeModelOverride ?? latestCtx?.model;
+    activeModelOverride ?? readFromCtx((ctx) => ctx.model);
 
   const clearExpiryRefreshTimer = () => {
     if (expiryRefreshTimer) {
@@ -87,17 +133,23 @@ export function registerPiModelGroupsExtension(
   };
 
   const refreshStatus = () => {
+    clearExpiryRefreshTimer();
+    if (isDisposed) {
+      return;
+    }
+
     const openCount = circuitBreaker.getOpenCount();
-    updateStatusBar(latestCtx, {
-      config: currentConfig,
-      activeModel: getActiveModel(),
-      lastRoutedByGroup,
-      openCircuitCount: openCount,
+    const active = runWithActiveCtx((ctx) => {
+      updateStatusBar(ctx, {
+        config: currentConfig,
+        activeModel: getActiveModel(),
+        lastRoutedByGroup,
+        openCircuitCount: openCount,
+      });
     });
 
     // Schedule passive UI refresh when the nearest circuit cooldown expires (no probe sent)
-    clearExpiryRefreshTimer();
-    if (!currentConfig.showStatusBar) {
+    if (!active || !currentConfig.showStatusBar || isDisposed) {
       return;
     }
     const nextExpiryMs = circuitBreaker.getNextExpiryMs();
@@ -112,26 +164,31 @@ export function registerPiModelGroupsExtension(
 
   const streamRouter = createGroupStreamRouter({
     getConfig: () => currentConfig,
-    getRegistry: () => latestCtx?.modelRegistry,
+    getRegistry: getModelRegistry,
     circuitBreaker,
     streamSimple: deps.streamSimple,
     createEventStream: deps.createEventStream,
     onRouteActive: (info) => {
+      if (isDisposed) return;
       lastRoutedByGroup.set(info.groupId, info.modelKey);
       refreshStatus();
     },
     onFallback: (info) => {
-      notifyInfo(
-        latestCtx,
-        `${info.groupId}: ${info.fromModelKey} (${truncateReason(info.reason)}) → ${info.toModelKey}`,
-      );
+      runWithActiveCtx((ctx) => {
+        notifyInfo(
+          ctx,
+          `${info.groupId}: ${info.fromModelKey} (${truncateReason(info.reason)}) → ${info.toModelKey}`,
+        );
+      });
     },
     onCircuitTrip: (info) => {
       const secs = Math.max(1, Math.round(info.cooldownMs / 1000));
-      notifyWarn(
-        latestCtx,
-        `circuit open: ${info.modelKey} (${info.consecutiveFailures}x fail, cooldown ${secs}s)`,
-      );
+      runWithActiveCtx((ctx) => {
+        notifyWarn(
+          ctx,
+          `circuit open: ${info.modelKey} (${info.consecutiveFailures}x fail, cooldown ${secs}s)`,
+        );
+      });
       refreshStatus();
     },
     onAllFailed: (groupId, diagnostics) => {
@@ -144,10 +201,12 @@ export function registerPiModelGroupsExtension(
       if (cooldownCount > 0) parts.push(`${cooldownCount} cooldown`);
       if (failedCount > 0) parts.push(`${failedCount} failed`);
       if (missingCount > 0) parts.push(`${missingCount} unconfigured`);
-      notifyError(
-        latestCtx,
-        `${currentConfig.provider}/${groupId} unavailable (${parts.join(", ") || "empty"})`,
-      );
+      runWithActiveCtx((ctx) => {
+        notifyError(
+          ctx,
+          `${currentConfig.provider}/${groupId} unavailable (${parts.join(", ") || "empty"})`,
+        );
+      });
       refreshStatus();
     },
   });
@@ -158,34 +217,80 @@ export function registerPiModelGroupsExtension(
     baseUrl: VIRTUAL_PROVIDER_BASE_URL,
     apiKey: VIRTUAL_PROVIDER_API_KEY,
     api: VIRTUAL_PROVIDER_API,
-    models: buildProviderModels(config, latestCtx?.modelRegistry),
+    models: buildProviderModels(config, getModelRegistry()),
     streamSimple: streamRouter,
   });
 
-  const registerCurrentProvider = () => {
-    const nextProvider = currentConfig.provider;
+  const dispose = () => {
+    if (isDisposed) return;
+    isDisposed = true;
+    clearExpiryRefreshTimer();
+    if (watcher) {
+      watcher.close();
+      watcher = null;
+    }
+    clearCapturedContext();
+    activeModelOverride = undefined;
     if (
+      providerRegistered &&
       registeredProviderName &&
-      registeredProviderName !== nextProvider &&
       typeof pi.unregisterProvider === "function"
     ) {
-      pi.unregisterProvider(registeredProviderName);
+      const nameToUnregister = registeredProviderName;
+      providerRegistered = false;
+      try {
+        pi.unregisterProvider(nameToUnregister);
+      } catch {
+        // Extension API may already be invalidated after session replacement or reload
+      }
     }
-    pi.registerProvider(nextProvider, buildProviderRegistration(currentConfig));
-    registeredProviderName = nextProvider;
+  };
+
+  const registerCurrentProvider = (ignoreStale = false): boolean => {
+    if (isDisposed) return false;
+    const nextProvider = currentConfig.provider;
+    try {
+      if (
+        providerRegistered &&
+        registeredProviderName &&
+        registeredProviderName !== nextProvider &&
+        typeof pi.unregisterProvider === "function"
+      ) {
+        pi.unregisterProvider(registeredProviderName);
+      }
+      pi.registerProvider(nextProvider, buildProviderRegistration(currentConfig));
+      registeredProviderName = nextProvider;
+      providerRegistered = true;
+      return true;
+    } catch (err) {
+      if (ignoreStale && isStaleExtensionError(err)) {
+        dispose();
+        return false;
+      }
+      throw err;
+    }
   };
 
   const applyThinkingLevelForModel = (model: ModelLike | undefined) => {
-    if (!model || model.provider !== currentConfig.provider) return;
+    if (isDisposed || !model || model.provider !== currentConfig.provider) return;
     const group = currentConfig.groups[model.id];
     if (!group) return;
     const thinkingLevel = resolveGroupThinkingLevel(currentConfig, group);
     if (thinkingLevel && typeof pi.setThinkingLevel === "function") {
-      pi.setThinkingLevel(thinkingLevel);
+      try {
+        pi.setThinkingLevel(thinkingLevel);
+      } catch (err) {
+        if (isStaleExtensionError(err)) {
+          dispose();
+          return;
+        }
+        throw err;
+      }
     }
   };
 
   const handleConfigReload = (result: ConfigLoadResult) => {
+    if (isDisposed) return;
     currentLoad = result;
     currentConfig = result.config;
 
@@ -196,44 +301,57 @@ export function registerPiModelGroupsExtension(
       }
     }
 
-    registerCurrentProvider();
+    if (!registerCurrentProvider(true)) {
+      return;
+    }
     refreshStatus();
 
     const groupIds = Object.keys(currentConfig.groups);
     if (result.source === "default") {
-      notifyWarn(
-        latestCtx,
-        `config fallback (${result.reason}): using defaults (${currentConfig.provider}: ${groupIds.join(", ")})`,
-      );
+      runWithActiveCtx((ctx) => {
+        notifyWarn(
+          ctx,
+          `config fallback (${result.reason}): using defaults (${currentConfig.provider}: ${groupIds.join(", ")})`,
+        );
+      });
     } else if (result.warnings.length > 0) {
-      notifyWarn(
-        latestCtx,
-        `reloaded ${currentConfig.provider} (${result.warnings.length} warning${result.warnings.length > 1 ? "s" : ""}): ${truncateReason(result.warnings[0] ?? "")}`,
-      );
+      runWithActiveCtx((ctx) => {
+        notifyWarn(
+          ctx,
+          `reloaded ${currentConfig.provider} (${result.warnings.length} warning${result.warnings.length > 1 ? "s" : ""}): ${truncateReason(result.warnings[0] ?? "")}`,
+        );
+      });
     } else {
-      notifyInfo(
-        latestCtx,
-        `reloaded ${currentConfig.provider} (${groupIds.length} groups: ${groupIds.join(", ")})`,
-      );
+      runWithActiveCtx((ctx) => {
+        notifyInfo(
+          ctx,
+          `reloaded ${currentConfig.provider} (${groupIds.length} groups: ${groupIds.join(", ")})`,
+        );
+      });
     }
   };
 
   // Synchronous startup registration (no custom slash commands registered)
-  registerCurrentProvider();
+  registerCurrentProvider(false);
 
   // Lifecycle hooks
   pi.on("session_start", (_event, ctx) => {
+    isDisposed = false;
     latestCtx = ctx;
-    activeModelOverride = ctx.model;
+    activeModelOverride = readFromCtx((c) => c.model);
 
     // Re-register with real modelRegistry so conservative capability aggregation is accurate
-    registerCurrentProvider();
-    applyThinkingLevelForModel(ctx.model);
+    if (!registerCurrentProvider(true)) {
+      return;
+    }
+    applyThinkingLevelForModel(activeModelOverride);
     refreshStatus();
 
     if (pendingStartupWarnings.length > 0) {
-      notifyWarn(latestCtx, pendingStartupWarnings[0]!);
-      pendingStartupWarnings = [];
+      const warning = pendingStartupWarnings[0]!;
+      if (runWithActiveCtx((activeCtx) => notifyWarn(activeCtx, warning))) {
+        pendingStartupWarnings = [];
+      }
     }
 
     if (deps.enableWatcher !== false && !watcher) {
@@ -247,36 +365,34 @@ export function registerPiModelGroupsExtension(
   });
 
   pi.on("model_select", (event, ctx) => {
+    if (isDisposed) return;
     latestCtx = ctx;
-    const selected: ModelLike | undefined = event?.model ?? ctx.model;
+    const selected: ModelLike | undefined =
+      event?.model ?? readFromCtx((c) => c.model);
     activeModelOverride = selected;
     applyThinkingLevelForModel(selected);
     refreshStatus();
   });
 
   pi.on("turn_start", (_event, ctx) => {
+    if (isDisposed) return;
     latestCtx = ctx;
-    if (ctx.model) {
-      activeModelOverride = ctx.model;
+    const currentModel = readFromCtx((c) => c.model);
+    if (currentModel) {
+      activeModelOverride = currentModel;
     }
     refreshStatus();
   });
 
   pi.on("before_agent_start", (_event, ctx) => {
+    if (isDisposed) return;
     latestCtx = ctx;
-    if (ctx.model) {
-      activeModelOverride = ctx.model;
+    const currentModel = readFromCtx((c) => c.model);
+    if (currentModel) {
+      activeModelOverride = currentModel;
     }
     refreshStatus();
   });
-
-  const dispose = () => {
-    clearExpiryRefreshTimer();
-    if (watcher) {
-      watcher.close();
-      watcher = null;
-    }
-  };
 
   pi.on("session_shutdown", () => {
     dispose();

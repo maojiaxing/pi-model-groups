@@ -206,61 +206,82 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
 
     const outer = createStream();
 
+    const safeInvokeCallback = (fn: () => void) => {
+      try {
+        fn();
+      } catch {
+        // Observer/UI callbacks must never abort streaming, trip circuit breakers, or crash the process
+      }
+    };
+
     void (async () => {
-      const config = deps.getConfig();
-      const group = config.groups[virtualModel.id];
+      try {
+        // Respect caller cancellation before touching extension context, registry, or candidates
+        if (options?.signal?.aborted) {
+          const msg = createErrorAssistantMessage(
+            virtualModel,
+            "aborted",
+            "Request aborted by user.",
+          );
+          outer.push({ type: "error", reason: "aborted", error: msg });
+          outer.end(msg);
+          return;
+        }
 
-      if (!group) {
-        const msg = createErrorAssistantMessage(
-          virtualModel,
-          "error",
-          `Model group "${virtualModel.provider}/${virtualModel.id}" is not defined in configuration.`,
-        );
-        outer.push({ type: "error", reason: "error", error: msg });
-        outer.end(msg);
-        return;
-      }
+        const config = deps.getConfig();
+        const group = config.groups[virtualModel.id];
 
-      const registry = deps.getRegistry();
-      if (!registry) {
-        const msg = createErrorAssistantMessage(
-          virtualModel,
-          "error",
-          `Pi modelRegistry is not initialized yet for group "${group.id}".`,
-        );
-        outer.push({ type: "error", reason: "error", error: msg });
-        outer.end(msg);
-        return;
-      }
+        if (!group) {
+          const msg = createErrorAssistantMessage(
+            virtualModel,
+            "error",
+            `Model group "${virtualModel.provider}/${virtualModel.id}" is not defined in configuration.`,
+          );
+          outer.push({ type: "error", reason: "error", error: msg });
+          outer.end(msg);
+          return;
+        }
 
-      // Resolve real streamSimple function (injected for tests, or from @earendil-works/pi-ai)
-      let realStreamSimple = deps.streamSimple ?? getCachedPiAiRuntime()?.streamSimple;
-      if (!realStreamSimple) {
-        const runtime = await loadPiAiRuntime();
-        realStreamSimple = runtime?.streamSimple;
-      }
-      if (!realStreamSimple) {
-        const msg = createErrorAssistantMessage(
-          virtualModel,
-          "error",
-          `Unable to load streamSimple from @earendil-works/pi-ai.`,
-        );
-        outer.push({ type: "error", reason: "error", error: msg });
-        outer.end(msg);
-        return;
-      }
+        const registry = deps.getRegistry();
+        if (!registry) {
+          const msg = createErrorAssistantMessage(
+            virtualModel,
+            "error",
+            `Pi modelRegistry is unavailable for group "${group.id}" (session not initialized or already closed).`,
+          );
+          outer.push({ type: "error", reason: "error", error: msg });
+          outer.end(msg);
+          return;
+        }
 
-      // Respect caller cancellation before touching any candidate or circuit breaker
-      if (options?.signal?.aborted) {
-        const msg = createErrorAssistantMessage(
-          virtualModel,
-          "aborted",
-          "Request aborted by user.",
-        );
-        outer.push({ type: "error", reason: "aborted", error: msg });
-        outer.end(msg);
-        return;
-      }
+        // Resolve real streamSimple function (injected for tests, or from @earendil-works/pi-ai)
+        let realStreamSimple = deps.streamSimple ?? getCachedPiAiRuntime()?.streamSimple;
+        if (!realStreamSimple) {
+          const runtime = await loadPiAiRuntime();
+          realStreamSimple = runtime?.streamSimple;
+        }
+        if (!realStreamSimple) {
+          const msg = createErrorAssistantMessage(
+            virtualModel,
+            "error",
+            `Unable to load streamSimple from @earendil-works/pi-ai.`,
+          );
+          outer.push({ type: "error", reason: "error", error: msg });
+          outer.end(msg);
+          return;
+        }
+
+        // Re-check caller cancellation in case abort occurred while loading runtime
+        if (options?.signal?.aborted) {
+          const msg = createErrorAssistantMessage(
+            virtualModel,
+            "aborted",
+            "Request aborted by user.",
+          );
+          outer.push({ type: "error", reason: "aborted", error: msg });
+          outer.end(msg);
+          return;
+        }
 
       const cbPolicy = resolveGroupCircuitBreakerPolicy(config, group);
       const fbPolicy = resolveGroupFallbackPolicy(config, group);
@@ -314,12 +335,15 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
 
         // Notify fallback transition & wait configured interval before calling next model
         if (lastFailedCandidate) {
-          deps.onFallback?.({
-            groupId: group.id,
-            fromModelKey: lastFailedCandidate.modelKey,
-            toModelKey: candidateKey,
-            reason: lastFailedCandidate.reason,
-          });
+          const failedCandidate = lastFailedCandidate;
+          safeInvokeCallback(() =>
+            deps.onFallback?.({
+              groupId: group.id,
+              fromModelKey: failedCandidate.modelKey,
+              toModelKey: candidateKey,
+              reason: failedCandidate.reason,
+            }),
+          );
 
           if (fbPolicy.fallbackDelayMs > 0) {
             const proceeded = await waitWithAbort(
@@ -416,12 +440,14 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
         const notifyRouteActiveOnce = () => {
           if (!activeNotified) {
             activeNotified = true;
-            deps.onRouteActive?.({
-              groupId: group.id,
-              modelKey: candidateKey,
-              realModel,
-              reenteredFromCooldown: availability.reenteredFromCooldown,
-            });
+            safeInvokeCallback(() =>
+              deps.onRouteActive?.({
+                groupId: group.id,
+                modelKey: candidateKey,
+                realModel,
+                reenteredFromCooldown: availability.reenteredFromCooldown,
+              }),
+            );
           }
         };
 
@@ -464,13 +490,15 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
               cbPolicy,
             );
             if (failRes.tripped) {
-              deps.onCircuitTrip?.({
-                groupId: group.id,
-                modelKey: candidateKey,
-                consecutiveFailures: failRes.consecutiveFailures,
-                cooldownMs: failRes.cooldownMs,
-                reason: classification.message,
-              });
+              safeInvokeCallback(() =>
+                deps.onCircuitTrip?.({
+                  groupId: group.id,
+                  modelKey: candidateKey,
+                  consecutiveFailures: failRes.consecutiveFailures,
+                  cooldownMs: failRes.cooldownMs,
+                  reason: classification.message,
+                }),
+              );
             }
           }
 
@@ -641,7 +669,7 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
       }
 
       // All candidates exhausted (skipped or failed before first output)
-      deps.onAllFailed?.(group.id, diagnostics);
+      safeInvokeCallback(() => deps.onAllFailed?.(group.id, diagnostics));
 
       // If at least one candidate was invoked and failed, passthrough the last failure verbatim
       if (lastFailedCandidate) {
@@ -664,6 +692,19 @@ export function createGroupStreamRouter(deps: GroupRouterDeps): StreamSimpleFn {
       );
       outer.push({ type: "error", reason: "error", error: exhaustedMsg });
       outer.end(exhaustedMsg);
+      } catch (err) {
+        const stopReason = options?.signal?.aborted ? "aborted" : "error";
+        const msg = createErrorAssistantMessage(
+          virtualModel,
+          stopReason,
+          extractErrorMessage(
+            err,
+            `Unexpected error while routing model group "${virtualModel.provider}/${virtualModel.id}".`,
+          ),
+        );
+        outer.push({ type: "error", reason: stopReason, error: msg });
+        outer.end(msg);
+      }
     })();
 
     return outer;

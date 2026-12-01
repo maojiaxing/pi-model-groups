@@ -727,4 +727,107 @@ describe("cross-protocol router & fallback safety boundaries", () => {
     assert.equal(result.stopReason, "aborted");
     assert.deepEqual(attempted, ["claude-sonnet-4-5"]);
   });
+
+  it("emits a clean error stream instead of unhandled rejection when getRegistry throws synchronously", async () => {
+    const config = buildConfig();
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => {
+        throw new Error(
+          "This extension ctx is stale after session replacement or reload.",
+        );
+      },
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+      streamSimple: () => {
+        throw new Error("should not reach upstream streamSimple");
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] });
+    const events = await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(events.at(-1)?.type, "error");
+    assert.equal(result.stopReason, "error");
+    assert.ok(result.errorMessage?.includes("extension ctx is stale"));
+  });
+
+  it("short-circuits already-aborted requests before calling getRegistry or getConfig", async () => {
+    let registryCalled = false;
+    let configCalled = false;
+    const controller = new AbortController();
+    controller.abort();
+
+    const router = createGroupStreamRouter({
+      getConfig: () => {
+        configCalled = true;
+        return buildConfig();
+      },
+      getRegistry: () => {
+        registryCalled = true;
+        throw new Error("This extension ctx is stale after session replacement or reload.");
+      },
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+    });
+
+    const stream = router(
+      virtualCodingModel,
+      { messages: [] },
+      { signal: controller.signal },
+    );
+    const events = await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(configCalled, false);
+    assert.equal(registryCalled, false);
+    assert.equal(events.at(-1)?.type, "error");
+    assert.equal(result.stopReason, "aborted");
+  });
+
+  it("does not abort healthy stream or trip circuit breaker when observer callbacks throw", async () => {
+    const config = buildConfig();
+    const cb = new ModelCircuitBreaker();
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      onRouteActive: () => {
+        throw new Error("This extension ctx is stale after session replacement or reload.");
+      },
+      onFallback: () => {
+        throw new Error("This extension ctx is stale after session replacement or reload.");
+      },
+      onCircuitTrip: () => {
+        throw new Error("This extension ctx is stale after session replacement or reload.");
+      },
+      streamSimple: (model) => {
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          if (model.provider === "anthropic") {
+            const err = makeAssistantMessage(model, "", "error", "HTTP 503");
+            s.push({ type: "error", reason: "error", error: err });
+            s.end(err);
+          } else {
+            const done = makeAssistantMessage(model, "recovered", "stop");
+            s.push({ type: "text_delta", contentIndex: 0, delta: "recovered", partial: done });
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          }
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] });
+    await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(result.stopReason, "stop");
+    assert.equal(result.provider, "openai");
+    assert.equal(cb.getState("openai/gpt-5.2-codex")?.consecutiveFailures, 0);
+  });
 });
