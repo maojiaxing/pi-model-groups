@@ -446,6 +446,123 @@ describe("pi-model-groups full extension integration", () => {
     }
   });
 
+  it("isolates provider routing and circuit state across independent ModelRuntimes", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-groups-runtime-isolation-"));
+    const configA = path.join(dir, "a.json");
+    const configB = path.join(dir, "b.json");
+    fs.writeFileSync(configA, JSON.stringify({
+      provider: "group",
+      defaults: { circuitBreaker: { failureThreshold: 1, cooldownMs: 10_000 } },
+      groups: { coding: { models: ["anthropic/claude-sonnet-4-5"] } },
+    }));
+    fs.writeFileSync(configB, JSON.stringify({
+      provider: "group",
+      defaults: { circuitBreaker: { failureThreshold: 1, cooldownMs: 10_000 } },
+      groups: { coding: { models: ["openai/gpt-5.2-codex"] } },
+    }));
+
+    const anthropic = makeModel("anthropic", "claude-sonnet-4-5", "anthropic-messages");
+    const openai = makeModel("openai", "gpt-5.2-codex", "openai-responses");
+    const makeHost = (sessionId: string, runtime: object, model: ModelLike) => {
+      const providers = new Map<string, ProviderConfigLike>();
+      const handlers = new Map<string, Array<(event: any, ctx: ExtensionContextLike) => unknown>>();
+      const pi: ExtensionAPILike = {
+        on(event, handler) {
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
+        registerProvider(name, provider) { providers.set(name, provider); },
+        unregisterProvider(name) { providers.delete(name); },
+      };
+      const ctx: ExtensionContextLike = {
+        hasUI: false,
+        modelRegistry: {
+          runtime,
+          find: (provider, id) => provider === model.provider && id === model.id ? model : undefined,
+          getAll: () => [model],
+          getApiKeyAndHeaders: async () => ({ ok: true }),
+        } as ModelRegistryLike & { runtime: object },
+        sessionManager: { getSessionId: () => sessionId },
+      };
+      const emit = (name: string) => {
+        for (const handler of handlers.get(name) ?? []) handler({}, ctx);
+      };
+      return { pi, ctx, providers, emit };
+    };
+
+    const hostA = makeHost("same-session", {}, anthropic);
+    const hostB = makeHost("same-session", {}, openai);
+    const controllerA = registerPiModelGroupsExtension(hostA.pi, {
+      configPath: configA,
+      enableWatcher: false,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        const stream = createLocalEventStream();
+        queueMicrotask(() => {
+          const err = makeMessage(model, "", "error", "503 unavailable");
+          stream.push({ type: "error", reason: "error", error: err });
+          stream.end(err);
+        });
+        return stream;
+      },
+    });
+    const controllerB = registerPiModelGroupsExtension(hostB.pi, {
+      configPath: configB,
+      enableWatcher: false,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        const stream = createLocalEventStream();
+        queueMicrotask(() => {
+          const done = makeMessage(model, "runtime B", "stop");
+          stream.push({ type: "text_delta", contentIndex: 0, delta: "runtime B", partial: done });
+          stream.push({ type: "done", reason: "stop", message: done });
+          stream.end(done);
+        });
+        return stream;
+      },
+    });
+
+    const run = async (host: typeof hostA) => {
+      const provider = host.providers.get("group")!;
+      const virtual: ModelLike = {
+        ...provider.models![0]!,
+        provider: "group",
+        api: provider.api!,
+      };
+      const stream = provider.streamSimple!(virtual, { messages: [] }, {
+        sessionId: host.ctx.sessionManager!.getSessionId(),
+      });
+      for await (const _ of stream) { /* drain */ }
+      return { result: await stream.result() };
+    };
+
+    try {
+      hostA.emit("session_start");
+      hostB.emit("session_start");
+      const resultA = await run(hostA);
+      const resultB = await run(hostB);
+      assert.equal(resultA.result.stopReason, "error");
+      assert.equal(resultB.result.stopReason, "stop");
+      assert.equal(resultB.result.provider, "openai");
+      assert.equal(controllerA.getCircuitBreaker().getState("anthropic/claude-sonnet-4-5")?.consecutiveFailures, 1);
+      assert.equal(controllerB.getCircuitBreaker().getState("anthropic/claude-sonnet-4-5"), undefined);
+
+      fs.writeFileSync(configA, "{");
+      const invalidReload = controllerA.reloadNow();
+      assert.equal(invalidReload.reason, "invalid_json");
+      assert.deepEqual(Object.keys(controllerA.getConfig().groups), ["coding"]);
+
+      controllerA.dispose();
+      const resultBAfterDispose = await run(hostB);
+      assert.equal(resultBAfterDispose.result.stopReason, "stop");
+    } finally {
+      controllerA.dispose();
+      controllerB.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("exposes the Pi extension entrypoint via extensions/model-groups.ts", () => {
     const registeredProviders = new Map<string, ProviderConfigLike>();
     const handlers = new Map<string, Array<(event: any, ctx: ExtensionContextLike) => unknown>>();
@@ -511,7 +628,7 @@ describe("pi-model-groups full extension integration", () => {
     const sharedModelRuntime = { id: "parent-model-runtime" };
     const sharedProviders = new Map<string, ProviderConfigLike>();
 
-    const makeSessionHost = (options: { hasUI: boolean }) => {
+    const makeSessionHost = (options: { hasUI: boolean; sessionId: string }) => {
       let stale = false;
       const staleErr =
         "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
@@ -564,6 +681,9 @@ describe("pi-model-groups full extension integration", () => {
         get modelRegistry() {
           assertActive();
           return registry;
+        },
+        sessionManager: {
+          getSessionId: () => options.sessionId,
         },
         get ui() {
           assertActive();
@@ -621,9 +741,9 @@ describe("pi-model-groups full extension integration", () => {
       return s;
     };
 
-    const parent = makeSessionHost({ hasUI: true });
-    const child1 = makeSessionHost({ hasUI: false });
-    const child2 = makeSessionHost({ hasUI: false });
+    const parent = makeSessionHost({ hasUI: true, sessionId: "parent-session" });
+    const child1 = makeSessionHost({ hasUI: false, sessionId: "child-session-1" });
+    const child2 = makeSessionHost({ hasUI: false, sessionId: "child-session-2" });
 
     const parentCtrl = registerPiModelGroupsExtension(parent.pi, {
       configPath,
@@ -657,10 +777,12 @@ describe("pi-model-groups full extension integration", () => {
         streamSimple: mockStreamSimple,
       });
 
-      // Even before child1's session_start runs, parent requests still succeed via live hub fallback
-      const sPreStart = sharedProviders.get("pokemon")!.streamSimple!(pichuModel, { messages: [] });
+      // An unbound provider callback must fail closed, even with a known session ID.
+      const sPreStart = sharedProviders.get("pokemon")!.streamSimple!(pichuModel, { messages: [] }, {
+        sessionId: "parent-session",
+      });
       for await (const _ of sPreStart) { /* drain */ }
-      assert.equal((await sPreStart.result()).stopReason, "stop");
+      assert.equal((await sPreStart.result()).stopReason, "error");
 
       // 3. Child #1 binds extensions (session_start with hasUI: false and a different model)
       child1.setModel(raichuModel);
@@ -668,7 +790,9 @@ describe("pi-model-groups full extension integration", () => {
 
       // Child #1 triggers an anthropic failure -> falls back to openai & trips shared circuit breaker
       failAnthropic = true;
-      const sChild = sharedProviders.get("pokemon")!.streamSimple!(raichuModel, { messages: [] });
+      const sChild = sharedProviders.get("pokemon")!.streamSimple!(raichuModel, { messages: [] }, {
+        sessionId: "child-session-1",
+      });
       for await (const _ of sChild) { /* drain */ }
       const rChild = await sChild.result();
       assert.equal(rChild.stopReason, "stop");
@@ -684,7 +808,7 @@ describe("pi-model-groups full extension integration", () => {
       const callsBeforeParent = upstreamCalls.length;
       const sParentAfterChild1 = sharedProviders.get("pokemon")!.streamSimple!(pichuModel, {
         messages: [],
-      });
+      }, { sessionId: "parent-session" });
       for await (const _ of sParentAfterChild1) { /* drain */ }
       const rParentAfterChild1 = await sParentAfterChild1.result();
       assert.equal(rParentAfterChild1.stopReason, "stop");
@@ -711,7 +835,7 @@ describe("pi-model-groups full extension integration", () => {
       assert.equal(sharedProviders.has("pokemon"), true);
       const sParentAfterChild2 = sharedProviders.get("pokemon")!.streamSimple!(pichuModel, {
         messages: [],
-      });
+      }, { sessionId: "parent-session" });
       for await (const _ of sParentAfterChild2) { /* drain */ }
       assert.equal((await sParentAfterChild2.result()).stopReason, "stop");
 

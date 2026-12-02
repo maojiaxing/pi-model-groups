@@ -223,6 +223,7 @@ export interface ModelRegistryLike {
   find(provider: string, modelId: string): ModelLike | undefined;
   getAll(): ModelLike[];
   getAvailable?: () => ModelLike[];
+  streamSimple?: StreamSimpleFn;
   getApiKeyAndHeaders?: (model: ModelLike) => Promise<ResolvedRequestAuthLike>;
   getApiKey?: (model: ModelLike) => Promise<string | undefined>;
 }
@@ -237,10 +238,16 @@ export interface ExtensionUIContextLike {
   theme?: ThemeLike;
 }
 
+export interface SessionManagerLike {
+  getSessionId: () => string;
+}
+
 export interface ExtensionContextLike {
   hasUI?: boolean;
   ui?: ExtensionUIContextLike;
   model?: ModelLike;
+  thinkingLevel?: ThinkingLevel;
+  sessionManager?: SessionManagerLike;
   modelRegistry: ModelRegistryLike;
 }
 

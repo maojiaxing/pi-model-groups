@@ -108,28 +108,111 @@ describe("ModelCircuitBreaker", () => {
     assert.equal(reTrip.consecutiveFailures, 3);
   });
 
-  it("supports 'reset' decay strategy (full failureThreshold budget restored on expiry)", () => {
-    let clock = 4_000_000;
+  it("decays failures with reset and keeps cooldown history across groups", () => {
+    let clock = 0;
+    const cb = new ModelCircuitBreaker(() => clock);
+    const policy: CircuitBreakerPolicy = { failureThreshold: 2, cooldownMs: 60_000, decayStrategy: "reset" };
+    assert.equal(cb.recordFailure("a", "503", policy).tripped, false);
+    assert.equal(cb.recordFailure("a", "503", policy).cooldownMs, 60_000);
+    assert.equal(cb.recordFailure("a", "late failure", policy).tripped, false);
+    clock += 60_000;
+    const shorter = { ...policy, cooldownMs: 1_000 };
+    assert.equal(cb.checkAvailability("a", shorter).consecutiveFailures, 0);
+    assert.equal(cb.recordFailure("a", "503", shorter).tripped, false);
+    assert.equal(cb.recordFailure("a", "503", shorter).cooldownMs, 120_000);
+    assert.equal(cb.recordFailure("b", "503", { ...shorter, failureThreshold: 1 }).cooldownMs, 1_000);
+    assert.equal(cb.recordFailure("c", "503", { ...shorter, failureThreshold: 1, cooldownMs: 9_000_000 }).cooldownMs, 1_800_000);
+  });
+
+  it("increases cooldown after each trip, caps it at 30 minutes, and resets after success", () => {
+    let clock = 5_000_000;
     const cb = new ModelCircuitBreaker(() => clock);
     const policy: CircuitBreakerPolicy = {
-      failureThreshold: 3,
-      cooldownMs: 5_000,
-      decayStrategy: "reset",
+      failureThreshold: 1,
+      cooldownMs: 10_000,
+      decayStrategy: "half",
     };
-    const modelKey = "anthropic/claude-opus-4-5";
+    const durations: number[] = [];
 
-    cb.recordFailure(modelKey, "err", policy);
-    cb.recordFailure(modelKey, "err", policy);
-    cb.recordFailure(modelKey, "err", policy);
+    for (let trip = 0; trip < 16; trip += 1) {
+      const result = cb.recordFailure("provider/model", "unavailable", policy);
+      assert.equal(result.tripped, true);
+      durations.push(result.cooldownMs);
+      clock = result.openUntil!;
+    }
 
-    clock += 5_000;
-    const avail = cb.checkAvailability(modelKey, policy);
-    assert.equal(avail.available, true);
-    assert.equal(avail.reenteredFromCooldown, true);
-    assert.equal(avail.consecutiveFailures, 0);
+    assert.deepEqual(durations.slice(0, 4), [10_000, 20_000, 40_000, 80_000]);
+    assert.equal(durations.at(-1), 30 * 60_000);
+    assert.ok(durations.every((duration, index) => index === 0 || duration >= durations[index - 1]!));
 
-    assert.equal(cb.recordFailure(modelKey, "err", policy).tripped, false);
-    assert.equal(cb.recordFailure(modelKey, "err", policy).tripped, false);
-    assert.equal(cb.recordFailure(modelKey, "err", policy).tripped, true);
+    cb.recordSuccess("provider/model");
+    const afterSuccess = cb.recordFailure("provider/model", "unavailable", policy);
+    assert.equal(afterSuccess.cooldownMs, 10_000);
+  });
+
+  it("admits one real half-open probe, retries after cancellation, and caps closed concurrency", () => {
+    let clock = 6_000_000;
+    const cb = new ModelCircuitBreaker(() => clock);
+    const policy: CircuitBreakerPolicy = {
+      failureThreshold: 2,
+      cooldownMs: 1_000,
+      decayStrategy: "half",
+    };
+    cb.recordFailure("provider/model", "unavailable", policy);
+    const opened = cb.recordFailure("provider/model", "unavailable", policy);
+    assert.equal(opened.tripped, true);
+
+    clock = opened.openUntil!;
+    const inspection = cb.checkAvailability("provider/model", policy);
+    assert.equal(inspection.available, true);
+    assert.equal(cb.getState("provider/model")?.openUntil, opened.openUntil);
+
+    const probe = cb.acquire("provider/model", policy);
+    assert.equal(probe.available, true);
+    if (!probe.available) return;
+    assert.equal(probe.reenteredFromCooldown, true);
+    const blockedProbe = cb.acquire("provider/model", policy);
+    assert.equal(blockedProbe.available, false);
+    probe.release();
+
+    const retryProbe = cb.acquire("provider/model", policy);
+    assert.equal(retryProbe.available, true);
+    if (!retryProbe.available) return;
+    assert.equal(retryProbe.reenteredFromCooldown, true);
+    retryProbe.success();
+
+    const first = cb.acquire("provider/model", policy);
+    const second = cb.acquire("provider/model", policy);
+    const overLimit = cb.acquire("provider/model", policy);
+    assert.equal(first.available, true);
+    assert.equal(second.available, true);
+    assert.equal(overLimit.available, false);
+    if (first.available) first.release();
+    if (second.available) second.release();
+  });
+
+  it("ignores a late success after another admitted request opens the circuit", () => {
+    const cb = new ModelCircuitBreaker();
+    const policy: CircuitBreakerPolicy = {
+      failureThreshold: 2,
+      cooldownMs: 1_000,
+      decayStrategy: "half",
+    };
+    const late = cb.acquire("provider/model", policy);
+    const failure1 = cb.acquire("provider/model", policy);
+    assert.equal(late.available, true);
+    assert.equal(failure1.available, true);
+    if (!late.available || !failure1.available) return;
+
+    failure1.failure("failure one");
+    const failure2 = cb.acquire("provider/model", policy);
+    assert.equal(failure2.available, true);
+    if (!failure2.available) return;
+    const trip = failure2.failure("failure two");
+    assert.equal(trip.tripped, true);
+    const openUntil = cb.getState("provider/model")?.openUntil;
+    late.success();
+    assert.equal(cb.getState("provider/model")?.openUntil, openUntil);
+    assert.equal(cb.getOpenCount(), 1);
   });
 });

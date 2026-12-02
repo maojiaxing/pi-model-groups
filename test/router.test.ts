@@ -66,6 +66,17 @@ async function collectEvents(stream: AsyncIterable<AssistantMessageEventLike>) {
   return events;
 }
 
+function successfulStream(model: ModelLike) {
+  const stream = createLocalEventStream();
+  queueMicrotask(() => {
+    const done = makeAssistantMessage(model, "ok", "stop");
+    stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: done });
+    stream.push({ type: "done", reason: "stop", message: done });
+    stream.end(done);
+  });
+  return stream;
+}
+
 describe("cross-protocol router & fallback safety boundaries", () => {
   const anthropicModel = makeModel(
     "anthropic",
@@ -213,6 +224,202 @@ describe("cross-protocol router & fallback safety boundaries", () => {
     assert.equal(cb.getState("openai/gpt-5.2-codex")?.consecutiveFailures, 0);
   });
 
+  it("prefers the last successful candidate per session and group", async () => {
+    const config = buildConfig();
+    const preferred = new Map<string, string>();
+    const calls: string[] = [];
+    let failedFirstAnthropicCall = false;
+
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: new ModelCircuitBreaker(),
+      getPreferredCandidate: (sessionId, groupId) => preferred.get(`${sessionId}\\u0000${groupId}`),
+      onRouteSuccess: (info) => {
+        if (info.sessionId) preferred.set(`${info.sessionId}\\u0000${info.groupId}`, info.modelKey);
+      },
+      createEventStream: createLocalEventStream,
+      streamSimple: (model, _ctx, options) => {
+        const sessionId = options?.sessionId ?? "missing";
+        calls.push(`${sessionId}:${model.provider}/${model.id}`);
+        const stream = createLocalEventStream();
+        queueMicrotask(() => {
+          if (sessionId === "one" && model.provider === "anthropic" && !failedFirstAnthropicCall) {
+            failedFirstAnthropicCall = true;
+            const err = makeAssistantMessage(model, "", "error", "503 unavailable");
+            stream.push({ type: "error", reason: "error", error: err });
+            stream.end(err);
+            return;
+          }
+          const done = makeAssistantMessage(model, "ok", "stop");
+          stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: done });
+          stream.push({ type: "done", reason: "stop", message: done });
+          stream.end(done);
+        });
+        return stream;
+      },
+    });
+
+    const run = async (sessionId: string) => {
+      const stream = router(virtualCodingModel, { messages: [] }, { sessionId });
+      await collectEvents(stream);
+      return stream.result();
+    };
+
+    assert.equal((await run("one")).provider, "openai");
+    assert.equal((await run("two")).provider, "anthropic");
+    assert.equal((await run("one")).provider, "openai");
+    assert.deepEqual(calls, [
+      "one:anthropic/claude-sonnet-4-5",
+      "one:openai/gpt-5.2-codex",
+      "two:anthropic/claude-sonnet-4-5",
+      "one:openai/gpt-5.2-codex",
+    ]);
+    assert.equal(preferred.get("one\\u0000coding"), "openai/gpt-5.2-codex");
+    assert.equal(preferred.get("two\\u0000coding"), "anthropic/claude-sonnet-4-5");
+  });
+
+  it("uses the owning registry's bound streamSimple without manually resolving credentials", async () => {
+    const config = buildConfig();
+    let authCalls = 0;
+    let dispatcherCalls = 0;
+    const registry: ModelRegistryLike = {
+      find: (provider, id) => [anthropicModel].find((m) => m.provider === provider && m.id === id),
+      getAll: () => [anthropicModel],
+      getApiKeyAndHeaders: async () => {
+        authCalls += 1;
+        return { ok: true, apiKey: "registry-key" };
+      },
+      streamSimple(model, _context, options) {
+        assert.equal(this, registry);
+        dispatcherCalls += 1;
+        assert.equal(options?.apiKey, undefined);
+        assert.equal(options?.headers, undefined);
+        assert.equal(options?.maxRetries, 0);
+        return successfulStream(model);
+      },
+    };
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => registry,
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+    });
+    const stream = router(virtualCodingModel, { messages: [] }, {
+      apiKey: "virtual-key",
+      headers: { authorization: "caller-value" },
+    });
+    await collectEvents(stream);
+    assert.equal((await stream.result()).stopReason, "stop");
+    assert.equal(dispatcherCalls, 1);
+    assert.equal(authCalls, 0);
+  });
+
+  it("bounds a hung credential lookup and falls back to the next model", async () => {
+    const config = buildConfig();
+    config.defaults.fallback.firstOutputTimeoutMs = 25;
+    const cb = new ModelCircuitBreaker();
+    const registry = buildRegistry([anthropicModel, openaiResponsesModel]);
+    registry.getApiKeyAndHeaders = async (model) => {
+      if (model.provider === "anthropic") return new Promise(() => {});
+      return { ok: true, apiKey: "openai-key" };
+    };
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => registry,
+      circuitBreaker: cb,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => successfulStream(model),
+    });
+    const startedAt = Date.now();
+    const stream = router(virtualCodingModel, { messages: [] });
+    await collectEvents(stream);
+    const result = await stream.result();
+    assert.equal(result.stopReason, "stop");
+    assert.equal(result.provider, "openai");
+    assert.ok(Date.now() - startedAt < 500);
+    assert.equal(cb.getState("anthropic/claude-sonnet-4-5")?.consecutiveFailures, 1);
+  });
+
+  it("preserves an explicit session thinking-off setting", async () => {
+    const config = buildConfig();
+    const received: Array<string | undefined> = [];
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel]),
+      getThinkingLevel: () => "off",
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+      streamSimple: (model, _ctx, options) => {
+        received.push(options?.reasoning);
+        return successfulStream(model);
+      },
+    });
+    const stream = router(virtualCodingModel, { messages: [] }, { sessionId: "off-session" });
+    await collectEvents(stream);
+    assert.equal((await stream.result()).stopReason, "stop");
+    assert.deepEqual(received, [undefined]);
+  });
+
+  it("reads a result-only success after fallback and ignores late timed-out output", { timeout: 1000 }, async () => {
+    const config = buildConfig();
+    config.defaults.fallback.firstOutputTimeoutMs = 15;
+    const late = createLocalEventStream();
+    const successes: string[] = [];
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+      onRouteSuccess: (info) => { successes.push(info.modelKey); },
+      streamSimple: (model) => {
+        if (model.provider === "anthropic") return late; // Ignores abort entirely.
+        const done = makeAssistantMessage(model, "result only");
+        return {
+          async *[Symbol.asyncIterator]() {},
+          result: async () => done,
+          push() {}, end() {},
+        };
+      },
+    });
+    const stream = router(virtualCodingModel, { messages: [] });
+    const events = await collectEvents(stream);
+    assert.equal((await stream.result()).provider, "openai");
+    const done = makeAssistantMessage(anthropicModel, "too late");
+    late.push({ type: "done", reason: "stop", message: done });
+    late.end(done);
+    await Promise.resolve();
+    assert.deepEqual(successes, ["openai/gpt-5.2-codex"]);
+    assert.equal(events.filter((event) => event.type === "done").length, 1);
+  });
+
+  it("cancels hung auth, iterator and final result without updating preference", { timeout: 1000 }, async () => {
+    for (const stage of ["auth", "iterator", "result"]) {
+      const config = buildConfig();
+      config.defaults.fallback.firstOutputTimeoutMs = 0;
+      const registry = buildRegistry([anthropicModel]);
+      if (stage === "auth") registry.getApiKeyAndHeaders = () => new Promise(() => {});
+      let successes = 0;
+      const cb = new ModelCircuitBreaker();
+      const router = createGroupStreamRouter({
+        getConfig: () => config, getRegistry: () => registry, circuitBreaker: cb,
+        createEventStream: createLocalEventStream,
+        onRouteSuccess: () => { successes++; },
+        streamSimple: () => stage === "iterator" ? createLocalEventStream() : {
+          async *[Symbol.asyncIterator]() {},
+          result: () => new Promise(() => {}), push() {}, end() {},
+        },
+      });
+      const controller = new AbortController();
+      const stream = router(virtualCodingModel, { messages: [] }, { signal: controller.signal });
+      setTimeout(() => controller.abort(), 5);
+      await collectEvents(stream);
+      assert.equal((await stream.result()).stopReason, "aborted", stage);
+      assert.equal(successes, 0);
+      assert.equal(cb.getState("anthropic/claude-sonnet-4-5"), undefined);
+    }
+  });
+
   it("strips unsupported reasoning option when falling back to a non-reasoning model", async () => {
     const config = buildConfig();
     config.groups.coding!.models = [
@@ -334,12 +541,14 @@ describe("cross-protocol router & fallback safety boundaries", () => {
     const cb = new ModelCircuitBreaker();
     const controller = new AbortController();
     const attempted: string[] = [];
+    let successCount = 0;
 
     const router = createGroupStreamRouter({
       getConfig: () => config,
       getRegistry: () => buildRegistry([anthropicModel, openaiResponsesModel]),
       circuitBreaker: cb,
       createEventStream: createLocalEventStream,
+      onRouteSuccess: () => { successCount += 1; },
       streamSimple: (model, _ctx, opts) => {
         attempted.push(`${model.provider}/${model.id}`);
         const s = createLocalEventStream();
@@ -360,6 +569,7 @@ describe("cross-protocol router & fallback safety boundaries", () => {
     assert.equal(result.stopReason, "aborted");
     assert.deepEqual(attempted, ["anthropic/claude-sonnet-4-5"]);
     assert.equal(cb.getState("anthropic/claude-sonnet-4-5"), undefined);
+    assert.equal(successCount, 0);
   });
 
   it("filters ignorePatterns (default: no circuit count & no fallback; configurable override)", async () => {

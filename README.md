@@ -14,11 +14,13 @@
   - **流中防脏拼接**：一旦上游已输出文本增量（`text_delta`）、思考增量（`thinking_delta`）或工具调用起始（`toolcall_start`），中途报错立即停止切换，绝不拼出损坏上下文。
   - **错误过滤与中止透传**：用户主动取消（Abort）直接透传不回退；命中 `ignorePatterns`（如 HTTP 400 参数错误）默认既不计熔断也不无效回退（行为均可按需配置）。
   - **全失败透传原始错误**：若组内所有实际调用过的候选均失败，直接原样透传**最后一次调用失败**的上游错误信息，排查问题不绕弯。
-- **全局共享模型级熔断 + 冷却到期免探测复出**：
+- **会话级候选偏好**：首次请求按配置顺序尝试；如果 A 失败而 B 成功，同一会话下次请求该组时先尝试 B，再按原顺序尝试其余可用候选。中途失败或取消不会更改偏好。
+- **运行时共享模型级熔断**：
   - 按底层真实模型 `provider/id` 跨分组共享健康状态，不重复殴打已宕机节点。
-  - 连续失败达 `failureThreshold` 后进入熔断跳过期；冷却到期后**不发主动探测请求**，直接按配置的衰减策略（`"half"` / `"threshold-edge"` / `"reset"`）放回活跃队列，由下一次真实请求一锤定音。
+  - 达到 `failureThreshold` 后跳过该模型。首次冷却使用 `cooldownMs`；连续再次进入冷却时等待时间翻倍，单次最多 30 分钟。模型成功完成一次请求后重置；取消、跳过和仅仅等到冷却到期都不重置。
+  - 冷却到期后不发送后台探测，只放行一个真实请求；失败计数仍按 `decayStrategy` 衰减。共享同一 Pi 运行时的会话共享熔断状态，独立运行时互不影响。
 - **模型选择超灵活**：既可以直接写 `provider/id`、只写模型 ID，也可以用**正则**批量捞模型（自动按顺序优先级去重，且自动排除虚拟 Provider 防递归）。
-- **外部配置防抖热更新**：改完 `~/.pi/agent/model-groups.json` 保存即刷新（兼容编辑器原子保存）；文件缺失、手滑写坏 JSON 或填错字段都会安全降级默认配置并给提示，绝不卡死会话。
+- **外部配置防抖热更新**：改完 `~/.pi/agent/model-groups.json` 保存即刷新（兼容编辑器原子保存）；启动时配置缺失或无法解析会使用内置默认值；已有有效配置后，热重载读取或解析失败将保留上一份有效配置并提示。
 
 ---
 
@@ -27,7 +29,7 @@
 ```mermaid
 flowchart LR
     U["/model 选择 group/coding"] --> R["跨协议流式路由器"]
-    R --> CB{"熔断器检查\n(按 provider/id 全局共享)"}
+    R --> CB{"熔断器检查\n(按 provider/id 在运行时内共享)"}
     CB -->|"冷却期内"| Skip["直接跳过"]
     CB -->|"活跃 / 冷却到期衰减复出"| M1["候选 1\nanthropic-messages"]
     M1 -->|"首包前 429/5xx/超时"| M2["同请求内无感 Fallback\nopenai-responses"]
@@ -134,7 +136,7 @@ cp model-groups.example.json ~/.pi/agent/model-groups.json
 | `showStatusBar` | `boolean` | `false` | 是否在 footer 下方展示当前命中模型与熔断计数（默认隐藏，可随时设为 `true` 热重载开启） |
 | `defaults.thinkingLevel` | `ThinkingLevel` | `"medium"` | 默认思考深度（`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`） |
 | `defaults.circuitBreaker.failureThreshold` | `number` | `3` | 连续失败触发熔断的阈值 |
-| `defaults.circuitBreaker.cooldownMs` | `number` | `60000` | 熔断跳过冷却时长（ms） |
+| `defaults.circuitBreaker.cooldownMs` | `number` | `60000` | 首次熔断冷却时长（ms），再次熔断翻倍；首次和后续均不超过 30 分钟 |
 | `defaults.circuitBreaker.decayStrategy` | `"half" \| "threshold-edge" \| "reset"` | `"half"` | 冷却到期重回活跃列时的失败计数衰减策略：`half`（减半缓冲）/ `threshold-edge`（保持 `threshold - 1`，再错一次立即重开）/ `reset`（完全清零） |
 | `defaults.fallback.maxRetries` | `number` | `0` | 单模型默认不重试（`0`），直接交由组内 Fallback 切换 |
 | `defaults.fallback.fallbackDelayMs` | `number` | `100` | 组内模型调用失败后切换到下一个候选模型前的等待间隔（ms） |
@@ -162,6 +164,6 @@ npm test
 
 ### 手工验证清单
 
-1. **列表与热更新**：保存 `~/.pi/agent/model-groups.json` 后执行 `/model` 或 `Ctrl+L`，确认出现 `group/xxx`；增删分组并保存，确认无需额外命令自动刷新；故意写入非法 JSON，确认弹出提示并安全回退默认配置不阻塞会话。
+1. **列表与热更新**：保存 `~/.pi/agent/model-groups.json` 后执行 `/model` 或 `Ctrl+L`，确认出现 `group/xxx`；增删分组并保存，确认无需额外命令自动刷新；故意写入非法 JSON，确认弹出提示并保留上次有效配置。
 2. **跨协议无感 Fallback**：同一分组混编不同协议模型，令首顺位返回 429/5xx，确认单次对话内自动切至次顺位协议模型并拿到完整回复；若全部调用失败，确认返回最后一次上游失败的真实错误信息。
 3. **熔断与免探测复出**：调小 `failureThreshold: 2`、`cooldownMs: 15000`（可临时开启 `showStatusBar: true` 观察计数），连续失败 2 次后确认后续请求直接跳过故障模型；等待冷却到期后直接发正常请求，确认期间零探测请求且模型重新参与调度并按 `decayStrategy` 更新计数。

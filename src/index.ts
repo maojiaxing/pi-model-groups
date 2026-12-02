@@ -1,4 +1,4 @@
-import { buildProviderModels } from "./capabilities.js";
+import { buildProviderModels, resolveGroupCandidates } from "./capabilities.js";
 import { ModelCircuitBreaker } from "./circuit-breaker.js";
 import {
   ConfigWatcher,
@@ -52,6 +52,8 @@ interface SessionBinding {
   getRegistry: () => ModelRegistryLike | undefined;
   hasLiveUI: () => boolean;
   getActiveModel: () => ModelLike | undefined;
+  getSessionId: () => string | undefined;
+  getThinkingLevel: () => string | undefined;
   runWithUI: (fn: (ctx: ExtensionContextLike) => void) => boolean;
   registerProvider: (
     providerName: string,
@@ -64,18 +66,19 @@ interface SessionBinding {
 }
 
 interface RuntimeHub {
-  isShared: boolean;
-  readonly configPath: string;
+  configPath: string;
   readonly circuitBreaker: ModelCircuitBreaker;
   readonly lastRoutedByGroup: Map<string, string>;
+  readonly lastRoutedBySession: Map<string, string>;
   readonly bindings: Set<SessionBinding>;
+  routeCore: StreamSimpleFn;
   currentLoad: ConfigLoadResult;
   currentConfig: ModelGroupsConfig;
   registeredProviderName: string;
   providerRegistered: boolean;
   watcher: ConfigWatcher | null;
   expiryRefreshTimer: NodeJS.Timeout | null;
-  readonly enableWatcher: boolean;
+  enableWatcher: boolean;
   streamRouter: StreamSimpleFn;
 
   markShared: (runtimeKey: object) => void;
@@ -104,10 +107,9 @@ interface RuntimeHub {
 
 interface GlobalRuntimeHubStore {
   byRuntime: WeakMap<object, RuntimeHub>;
-  activeHubs: Set<RuntimeHub>;
 }
 
-const GLOBAL_HUB_STORE_KEY = Symbol.for("pi-model-groups.runtimeHubStore.v1");
+const GLOBAL_HUB_STORE_KEY = Symbol.for("pi-model-groups.runtimeHubStore.v2");
 
 function getGlobalRuntimeHubStore(): GlobalRuntimeHubStore {
   const g = globalThis as typeof globalThis & {
@@ -116,7 +118,6 @@ function getGlobalRuntimeHubStore(): GlobalRuntimeHubStore {
   if (!g[GLOBAL_HUB_STORE_KEY]) {
     g[GLOBAL_HUB_STORE_KEY] = {
       byRuntime: new WeakMap<object, RuntimeHub>(),
-      activeHubs: new Set<RuntimeHub>(),
     };
   }
   return g[GLOBAL_HUB_STORE_KEY]!;
@@ -128,26 +129,6 @@ function getModelRuntimeKey(
   if (!registry || typeof registry !== "object") return undefined;
   const runtime = (registry as { runtime?: unknown }).runtime;
   return runtime && typeof runtime === "object" ? (runtime as object) : undefined;
-}
-
-function findFallbackLiveHub(providerName?: string): RuntimeHub | undefined {
-  const store = getGlobalRuntimeHubStore();
-  let fallback: RuntimeHub | undefined;
-  for (const hub of [...store.activeHubs]) {
-    if (!hub.hasLiveBindings()) {
-      store.activeHubs.delete(hub);
-      continue;
-    }
-    if (
-      providerName &&
-      (hub.registeredProviderName === providerName ||
-        hub.currentConfig.provider === providerName)
-    ) {
-      return hub;
-    }
-    fallback ??= hub;
-  }
-  return fallback;
 }
 
 function truncateReason(reason: string, maxLen = 64): string {
@@ -173,16 +154,24 @@ function createRuntimeHub(options: {
   enableWatcher: boolean;
   streamSimple?: StreamSimpleFn;
   createEventStream?: CreateEventStreamFn;
-  resolveHubForRouter: () => RuntimeHub;
+  resolveHub: () => RuntimeHub;
 }): RuntimeHub {
   const store = getGlobalRuntimeHubStore();
+  const forgetBindingSession = (binding: SessionBinding) => {
+    const sessionId = binding.getSessionId();
+    if (!sessionId) return;
+    for (const key of [...hub.lastRoutedBySession.keys()]) {
+      if (key.startsWith(`${sessionId}\u0000`)) hub.lastRoutedBySession.delete(key);
+    }
+  };
 
   const hub: RuntimeHub = {
-    isShared: false,
     configPath: options.configPath,
     circuitBreaker: options.circuitBreaker,
     lastRoutedByGroup: new Map<string, string>(),
+    lastRoutedBySession: new Map<string, string>(),
     bindings: new Set<SessionBinding>(),
+    routeCore: undefined as unknown as StreamSimpleFn,
     currentLoad: options.initialLoad,
     currentConfig: options.initialLoad.config,
     registeredProviderName: options.initialLoad.config.provider,
@@ -193,17 +182,13 @@ function createRuntimeHub(options: {
     streamRouter: undefined as unknown as StreamSimpleFn,
 
     markShared(runtimeKey: object) {
-      if (hub.isShared) return;
-      hub.isShared = true;
       store.byRuntime.set(runtimeKey, hub);
-      if (hub.bindings.size > 0) {
-        store.activeHubs.add(hub);
-      }
     },
 
     pruneDeadBindings() {
       for (const binding of [...hub.bindings]) {
         if (!binding.isAlive()) {
+          forgetBindingSession(binding);
           hub.bindings.delete(binding);
           binding.markDetached();
         }
@@ -211,9 +196,6 @@ function createRuntimeHub(options: {
       if (hub.bindings.size === 0) {
         hub.clearExpiryRefreshTimer();
         hub.closeWatcher();
-        if (hub.isShared) {
-          store.activeHubs.delete(hub);
-        }
       }
     },
 
@@ -264,9 +246,6 @@ function createRuntimeHub(options: {
         }
       }
       hub.bindings.add(binding);
-      if (hub.isShared) {
-        store.activeHubs.add(hub);
-      }
       return {
         isFirstLiveBinding: !hadLiveBindings,
         tookOverUI: !hadLiveUI && binding.hasLiveUI(),
@@ -275,13 +254,11 @@ function createRuntimeHub(options: {
 
     detachBinding(binding: SessionBinding, unregisterIfLast: boolean) {
       hub.bindings.delete(binding);
+      forgetBindingSession(binding);
       hub.pruneDeadBindings();
       if (hub.bindings.size === 0) {
         hub.clearExpiryRefreshTimer();
         hub.closeWatcher();
-        if (hub.isShared) {
-          store.activeHubs.delete(hub);
-        }
         if (unregisterIfLast && hub.providerRegistered && hub.registeredProviderName) {
           const nameToUnregister = hub.registeredProviderName;
           hub.providerRegistered = false;
@@ -331,7 +308,12 @@ function createRuntimeHub(options: {
         updateStatusBar(ctx, {
           config: hub.currentConfig,
           activeModel: uiBinding.getActiveModel(),
-          lastRoutedByGroup: hub.lastRoutedByGroup,
+          lastRoutedByGroup: uiBinding.getSessionId()
+            ? new Map(Object.keys(hub.currentConfig.groups).flatMap((groupId) => {
+                const candidate = hub.lastRoutedBySession.get(`${uiBinding.getSessionId()}\u0000${groupId}`);
+                return candidate ? [[groupId, candidate] as [string, string]] : [];
+              }))
+            : hub.lastRoutedByGroup,
           openCircuitCount: openCount,
         });
       });
@@ -402,13 +384,14 @@ function createRuntimeHub(options: {
       }
 
       const nextProvider = hub.currentConfig.provider;
-      const previousProvider =
-        hub.providerRegistered && hub.registeredProviderName !== nextProvider
-          ? hub.registeredProviderName
-          : undefined;
       const registration = hub.buildProviderRegistration(hub.currentConfig);
+      let registered = false;
 
       for (const candidate of ordered) {
+        const previousProvider =
+          hub.providerRegistered && hub.registeredProviderName !== nextProvider
+            ? hub.registeredProviderName
+            : undefined;
         const ok = candidate.registerProvider(
           nextProvider,
           previousProvider,
@@ -418,9 +401,11 @@ function createRuntimeHub(options: {
         if (ok) {
           hub.registeredProviderName = nextProvider;
           hub.providerRegistered = true;
-          return true;
+          registered = true;
+          continue;
         }
         // Candidate's pi was stale; prune it and try the next live binding
+        forgetBindingSession(candidate);
         hub.bindings.delete(candidate);
         candidate.markDetached();
       }
@@ -428,11 +413,8 @@ function createRuntimeHub(options: {
       if (hub.bindings.size === 0) {
         hub.clearExpiryRefreshTimer();
         hub.closeWatcher();
-        if (hub.isShared) {
-          store.activeHubs.delete(hub);
-        }
       }
-      return false;
+      return registered;
     },
 
     handleConfigReload(result: ConfigLoadResult) {
@@ -440,9 +422,31 @@ function createRuntimeHub(options: {
       if (hub.bindings.size === 0) {
         return;
       }
+      if (result.source === "default" && hub.currentLoad.source !== "default") {
+        hub.notifyWarn(`config reload rejected (${result.reason}); keeping the last valid configuration`);
+        return;
+      }
 
       hub.currentLoad = result;
       hub.currentConfig = result.config;
+
+      for (const key of [...hub.lastRoutedBySession.keys()]) {
+        const separator = key.indexOf("\u0000");
+        const groupId = separator >= 0 ? key.slice(separator + 1) : "";
+        if (!hub.currentConfig.groups[groupId]) {
+          hub.lastRoutedBySession.delete(key);
+          continue;
+        }
+        const preferred = hub.lastRoutedBySession.get(key);
+        const { candidates } = resolveGroupCandidates(
+          hub.currentConfig.groups[groupId]!,
+          hub.currentConfig,
+          hub.getLiveRegistry(),
+        );
+        if (!candidates.some((candidate) => candidate.modelKey === preferred)) {
+          hub.lastRoutedBySession.delete(key);
+        }
+      }
 
       // Drop stale last-routed entries for removed groups
       for (const groupId of [...hub.lastRoutedByGroup.keys()]) {
@@ -473,45 +477,50 @@ function createRuntimeHub(options: {
     },
   };
 
-  const resolveEffectiveHub = (providerName?: string): RuntimeHub => {
-    const primary = options.resolveHubForRouter();
-    if (primary.hasLiveBindings()) {
-      return primary;
-    }
-    return (
-      findFallbackLiveHub(providerName ?? primary.currentConfig.provider) ??
-      primary
-    );
-  };
-
-  hub.streamRouter = createGroupStreamRouter({
-    getConfig: () => resolveEffectiveHub().currentConfig,
-    getRegistry: (providerName) =>
-      resolveEffectiveHub(providerName).getLiveRegistry(),
+  const routeCore = createGroupStreamRouter({
+    getConfig: () => hub.currentConfig,
+    getRegistry: (provider) => provider === hub.currentConfig.provider ? hub.getLiveRegistry() : undefined,
     circuitBreaker: hub.circuitBreaker,
-    getCircuitBreaker: () => resolveEffectiveHub().circuitBreaker,
+    getCircuitBreaker: () => hub.circuitBreaker,
+    getPreferredCandidate: (sessionId, groupId) =>
+      hub.lastRoutedBySession.get(`${sessionId}\u0000${groupId}`),
+    getThinkingLevel: (sessionId) => {
+      const binding = sessionId
+        ? [...hub.bindings].find((candidate) => candidate.getSessionId() === sessionId)
+        : undefined;
+      return binding?.getThinkingLevel();
+    },
     streamSimple: options.streamSimple,
     createEventStream: options.createEventStream,
-    onRouteActive: (info) => {
-      const targetHub = resolveEffectiveHub();
-      targetHub.lastRoutedByGroup.set(info.groupId, info.modelKey);
-      targetHub.refreshStatus();
+    onRouteActive: () => hub.refreshStatus(),
+    onRouteSuccess: (info) => {
+      let binding = info.sessionId
+        ? [...hub.bindings].find((candidate) => candidate.getSessionId() === info.sessionId)
+        : undefined;
+      if (info.sessionId && binding?.isAlive()) {
+        hub.lastRoutedBySession.set(`${info.sessionId}\u0000${info.groupId}`, info.modelKey);
+      } else if (!info.sessionId && hub.bindings.size === 1) {
+        binding = [...hub.bindings][0];
+      }
+      if (binding?.hasLiveUI()) hub.lastRoutedByGroup.set(info.groupId, info.modelKey);
+      hub.refreshStatus();
     },
     onFallback: (info) => {
-      resolveEffectiveHub().notifyInfo(
+      const binding = info.sessionId
+        ? [...hub.bindings].find((candidate) => candidate.getSessionId() === info.sessionId)
+        : hub.bindings.size === 1 ? [...hub.bindings][0] : undefined;
+      if (binding?.hasLiveUI()) binding.runWithUI((ctx) => notifyInfo(ctx,
         `${info.groupId}: ${info.fromModelKey} (${truncateReason(info.reason)}) → ${info.toModelKey}`,
-      );
+      ));
     },
     onCircuitTrip: (info) => {
       const secs = Math.max(1, Math.round(info.cooldownMs / 1000));
-      const targetHub = resolveEffectiveHub();
-      targetHub.notifyWarn(
+      hub.notifyWarn(
         `circuit open: ${info.modelKey} (${info.consecutiveFailures}x fail, cooldown ${secs}s)`,
       );
-      targetHub.refreshStatus();
+      hub.refreshStatus();
     },
-    onAllFailed: (groupId, diagnostics) => {
-      const targetHub = resolveEffectiveHub();
+    onAllFailed: (groupId, diagnostics, sessionId) => {
       const cooldownCount = diagnostics.filter((d) => d.status === "cooldown").length;
       const failedCount = diagnostics.filter((d) => d.status === "failed").length;
       const missingCount = diagnostics.filter(
@@ -521,12 +530,26 @@ function createRuntimeHub(options: {
       if (cooldownCount > 0) parts.push(`${cooldownCount} cooldown`);
       if (failedCount > 0) parts.push(`${failedCount} failed`);
       if (missingCount > 0) parts.push(`${missingCount} unconfigured`);
-      targetHub.notifyError(
-        `${targetHub.currentConfig.provider}/${groupId} unavailable (${parts.join(", ") || "empty"})`,
-      );
-      targetHub.refreshStatus();
+      const binding = sessionId
+        ? [...hub.bindings].find((candidate) => candidate.getSessionId() === sessionId)
+        : hub.bindings.size === 1 ? [...hub.bindings][0] : undefined;
+      if (binding?.hasLiveUI()) binding.runWithUI((ctx) => notifyError(ctx,
+        `${hub.currentConfig.provider}/${groupId} unavailable (${parts.join(", ") || "empty"})`,
+      ));
+      hub.refreshStatus();
     },
   });
+  hub.routeCore = routeCore;
+  hub.streamRouter = (model, context, streamOptions) => {
+    // Only this extension's bound runtime may dispatch this provider entry.
+    const owner = options.resolveHub();
+    owner.pruneDeadBindings();
+    const sessionId = streamOptions?.sessionId ?? (owner.bindings.size === 1
+      ? [...owner.bindings][0]?.getSessionId()
+      : undefined);
+    return owner.routeCore(model, context, sessionId ? { ...streamOptions, sessionId } : streamOptions);
+  };
+
 
   return hub;
 }
@@ -549,6 +572,7 @@ export function registerPiModelGroupsExtension(
 
   let latestCtx: ExtensionContextLike | undefined;
   let activeModelOverride: ModelLike | undefined;
+  let bindingSessionId: string | undefined;
   let isDisposed = false;
 
   const localHub = createRuntimeHub({
@@ -558,7 +582,7 @@ export function registerPiModelGroupsExtension(
     enableWatcher: deps.enableWatcher !== false,
     streamSimple: deps.streamSimple,
     createEventStream: deps.createEventStream,
-    resolveHubForRouter: () => activeHub,
+    resolveHub: () => activeHub,
   });
 
   let activeHub: RuntimeHub = localHub;
@@ -597,6 +621,8 @@ export function registerPiModelGroupsExtension(
     isDisposed: () => isDisposed,
     isAlive: isCtxAlive,
     getRegistry: () => readFromCtx((ctx) => ctx.modelRegistry),
+    getSessionId: () => bindingSessionId,
+    getThinkingLevel: () => readFromCtx((ctx) => pi.getThinkingLevel?.() ?? ctx.thinkingLevel),
     hasLiveUI: () =>
       Boolean(
         readFromCtx((ctx) => ctx.hasUI !== false && Boolean(ctx.ui)),
@@ -628,6 +654,7 @@ export function registerPiModelGroupsExtension(
           pi.unregisterProvider(previousProviderName);
         }
         pi.registerProvider(providerName, registration);
+        activeModelOverride = readFromCtx((ctx) => ctx.model);
         return true;
       } catch (err) {
         if (ignoreStale && isStaleExtensionError(err)) {
@@ -653,10 +680,14 @@ export function registerPiModelGroupsExtension(
     },
   };
 
-  const applyThinkingLevelForModel = (model: ModelLike | undefined) => {
+  const applyThinkingLevelForModel = (
+    model: ModelLike | undefined,
+    onlyIfUnset = false,
+  ) => {
     if (isDisposed || !model || model.provider !== activeHub.currentConfig.provider) {
       return;
     }
+    if (onlyIfUnset && binding.getThinkingLevel() !== undefined) return;
     const group = activeHub.currentConfig.groups[model.id];
     if (!group) return;
     const thinkingLevel = resolveGroupThinkingLevel(activeHub.currentConfig, group);
@@ -675,6 +706,13 @@ export function registerPiModelGroupsExtension(
 
   const dispose = () => {
     if (isDisposed) return;
+    const sessionId = bindingSessionId;
+    if (sessionId) {
+      for (const key of [...activeHub.lastRoutedBySession.keys()]) {
+        if (key.startsWith(`${sessionId}\u0000`)) activeHub.lastRoutedBySession.delete(key);
+      }
+    }
+    bindingSessionId = undefined;
     isDisposed = true;
     clearCapturedContext();
     activeModelOverride = undefined;
@@ -698,6 +736,13 @@ export function registerPiModelGroupsExtension(
     isDisposed = false;
     latestCtx = ctx;
     activeModelOverride = readFromCtx((c) => c.model);
+    const previousSessionId = bindingSessionId;
+    bindingSessionId = readFromCtx((c) => c.sessionManager?.getSessionId());
+    if (previousSessionId && previousSessionId !== bindingSessionId) {
+      for (const key of [...activeHub.lastRoutedBySession.keys()]) {
+        if (key.startsWith(`${previousSessionId}\u0000`)) activeHub.lastRoutedBySession.delete(key);
+      }
+    }
 
     // Join or create a shared RuntimeHub keyed by the underlying ModelRuntime so
     // in-process subagents (e.g. pi-tachikoma) sharing a ModelRuntime do not clobber
@@ -719,9 +764,11 @@ export function registerPiModelGroupsExtension(
     // Refresh config & router when taking over as primary session (startup or /reload)
     if (isFirstLiveBinding || tookOverUI) {
       if (activeHub !== localHub) {
+        activeHub.configPath = configPath;
+        activeHub.enableWatcher = deps.enableWatcher !== false;
+        activeHub.closeWatcher();
         activeHub.currentLoad = initialLoad;
         activeHub.currentConfig = initialLoad.config;
-        activeHub.streamRouter = localHub.streamRouter;
       }
     }
 
@@ -734,7 +781,7 @@ export function registerPiModelGroupsExtension(
       return;
     }
 
-    applyThinkingLevelForModel(activeModelOverride);
+    applyThinkingLevelForModel(activeModelOverride, true);
 
     if (isFirstLiveBinding || tookOverUI) {
       activeHub.refreshStatus();
@@ -787,7 +834,7 @@ export function registerPiModelGroupsExtension(
     getConfig: () => activeHub.currentConfig,
     getCircuitBreaker: () => activeHub.circuitBreaker,
     reloadNow: () => {
-      const result = loadConfigSync(configPath);
+      const result = loadConfigSync(activeHub.configPath);
       activeHub.handleConfigReload(result);
       return result;
     },
