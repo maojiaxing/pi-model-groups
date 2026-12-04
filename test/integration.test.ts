@@ -207,9 +207,8 @@ describe("pi-model-groups full extension integration", () => {
       assert.ok(statusHistory.at(-1)?.includes("◈ group/coding → openai/gpt-5.2-codex"));
       assert.ok(
         notifications.some((n) =>
-          n.message.includes(
-            "◈ model-groups · coding: anthropic/claude-sonnet-4-5 (HTTP 503 Overloaded) → openai/gpt-5.2-codex",
-          ),
+          n.message.includes("‹ anthropic/claude-sonnet-4-5  × 503") &&
+          n.message.includes("› openai/gpt-5.2-codex"),
         ),
       );
 

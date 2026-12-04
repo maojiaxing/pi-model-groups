@@ -131,12 +131,6 @@ function getModelRuntimeKey(
   return runtime && typeof runtime === "object" ? (runtime as object) : undefined;
 }
 
-function truncateReason(reason: string, maxLen = 64): string {
-  const oneLine = reason.replace(/\s+/g, " ").trim();
-  if (oneLine.length <= maxLen) return oneLine;
-  return `${oneLine.slice(0, maxLen - 3)}...`;
-}
-
 function isStaleExtensionError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const msg = err.message.toLowerCase();
@@ -467,7 +461,7 @@ function createRuntimeHub(options: {
         );
       } else if (result.warnings.length > 0) {
         hub.notifyWarn(
-          `reloaded ${hub.currentConfig.provider} (${result.warnings.length} warning${result.warnings.length > 1 ? "s" : ""}): ${truncateReason(result.warnings[0] ?? "")}`,
+          `reloaded ${hub.currentConfig.provider} (${result.warnings.length} warning${result.warnings.length > 1 ? "s" : ""}): ${result.warnings[0] ?? ""}`,
         );
       } else {
         hub.notifyInfo(
@@ -509,9 +503,7 @@ function createRuntimeHub(options: {
       const binding = info.sessionId
         ? [...hub.bindings].find((candidate) => candidate.getSessionId() === info.sessionId)
         : hub.bindings.size === 1 ? [...hub.bindings][0] : undefined;
-      if (binding?.hasLiveUI()) binding.runWithUI((ctx) => notifyInfo(ctx,
-        `${info.groupId}: ${info.fromModelKey} (${truncateReason(info.reason)}) → ${info.toModelKey}`,
-      ));
+      if (binding?.hasLiveUI()) binding.runWithUI((ctx) => notifyInfo(ctx, info));
     },
     onCircuitTrip: (info) => {
       const secs = Math.max(1, Math.round(info.cooldownMs / 1000));
