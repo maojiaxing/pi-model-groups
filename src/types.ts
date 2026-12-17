@@ -1,5 +1,7 @@
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+export type ThinkingLevelMap = Partial<Record<ThinkingLevel, string | null>>;
+
 export type DecayStrategy = "half" | "threshold-edge" | "reset";
 
 export type ModelInputModality = "text" | "image";
@@ -126,6 +128,7 @@ export interface ModelLike {
   provider: string;
   baseUrl?: string;
   reasoning: boolean;
+  thinkingLevelMap?: ThinkingLevelMap;
   input: ModelInputModality[];
   cost: ModelCostLike;
   contextWindow: number;
@@ -138,6 +141,7 @@ export interface ProviderModelConfigLike {
   name: string;
   api?: string;
   reasoning: boolean;
+  thinkingLevelMap?: ThinkingLevelMap;
   input: ModelInputModality[];
   cost: ModelCostLike;
   contextWindow: number;

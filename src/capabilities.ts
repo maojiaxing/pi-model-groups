@@ -12,7 +12,15 @@ import type {
   ModelLike,
   ModelRegistryLike,
   ProviderModelConfigLike,
+  ThinkingLevelMap,
 } from "./types.js";
+
+/** Fixed 5-level virtual group thinking scale in Pi: off / low / medium / high / max. */
+export const VIRTUAL_GROUP_THINKING_LEVEL_MAP: ThinkingLevelMap = {
+  minimal: null,
+  xhigh: null,
+  max: "max",
+};
 
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 8_192;
@@ -218,7 +226,7 @@ export function aggregateGroupModel(
       maxTokens = Math.min(...validMaxTokens);
     }
 
-    reasoning = resolved.every((m) => Boolean(m.reasoning));
+    reasoning = resolved.some((m) => Boolean(m.reasoning));
     input = intersectInputs(resolved);
 
     const primaryCost = resolved[0]?.cost;
@@ -254,6 +262,7 @@ export function aggregateGroupModel(
     name: group.name,
     api: VIRTUAL_PROVIDER_API,
     reasoning,
+    thinkingLevelMap: { ...VIRTUAL_GROUP_THINKING_LEVEL_MAP },
     input,
     cost,
     contextWindow,

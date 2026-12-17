@@ -736,17 +736,18 @@ export function registerPiModelGroupsExtension(
       }
     }
 
-    // Join or create a shared RuntimeHub keyed by the underlying ModelRuntime so
+    // Join an existing live RuntimeHub keyed by the underlying ModelRuntime so
     // in-process subagents (e.g. pi-tachikoma) sharing a ModelRuntime do not clobber
     // the parent's provider registration, circuit breaker, or UI context when they exit.
+    // Ignore hubs with no live bindings so /reload always activates freshly loaded code.
     const registry = binding.getRegistry();
     const runtimeKey = getModelRuntimeKey(registry);
     if (runtimeKey) {
       const store = getGlobalRuntimeHubStore();
       const existing = store.byRuntime.get(runtimeKey);
-      if (existing && existing !== activeHub) {
+      if (existing && existing !== activeHub && existing.hasLiveBindings()) {
         activeHub = existing;
-      } else if (!existing) {
+      } else {
         activeHub.markShared(runtimeKey);
       }
     }

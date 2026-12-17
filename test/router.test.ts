@@ -3,7 +3,10 @@ import { describe, it } from "node:test";
 import { ModelCircuitBreaker } from "../src/circuit-breaker.js";
 import { VIRTUAL_PROVIDER_API, createDefaultConfig } from "../src/config.js";
 import { createLocalEventStream } from "../src/event-stream.js";
-import { createGroupStreamRouter } from "../src/router.js";
+import {
+  createGroupStreamRouter,
+  resolveCandidateThinkingLevel,
+} from "../src/router.js";
 import type {
   AssistantMessageEventLike,
   AssistantMessageLike,
@@ -1039,5 +1042,75 @@ describe("cross-protocol router & fallback safety boundaries", () => {
     assert.equal(result.stopReason, "stop");
     assert.equal(result.provider, "openai");
     assert.equal(cb.getState("openai/gpt-5.2-codex")?.consecutiveFailures, 0);
+  });
+
+  it("matches exact thinking level first and falls back high-to-low per candidate model", async () => {
+    const opusMax: ModelLike = {
+      ...makeModel("anthropic", "claude-opus-4-6", "anthropic-messages", true),
+      thinkingLevelMap: { minimal: null, max: "max" },
+    };
+    const codexXhigh: ModelLike = {
+      ...makeModel("openai", "gpt-5.2-codex", "openai-responses", true),
+      thinkingLevelMap: { xhigh: "xhigh" },
+    };
+    const geminiStandard: ModelLike = makeModel(
+      "google",
+      "gemini-2.5-pro",
+      "google-generative-ai",
+      true,
+    );
+    const mediumOnly: ModelLike = {
+      ...makeModel("custom", "medium-only", "openai-responses", true),
+      thinkingLevelMap: { minimal: null, low: null, high: null },
+    };
+
+    // Unit checks on direct matcher
+    assert.equal(resolveCandidateThinkingLevel(opusMax, "max"), "max");
+    assert.equal(resolveCandidateThinkingLevel(codexXhigh, "max"), "xhigh");
+    assert.equal(resolveCandidateThinkingLevel(geminiStandard, "max"), "high");
+    assert.equal(resolveCandidateThinkingLevel(mediumOnly, "high"), "medium");
+    assert.equal(resolveCandidateThinkingLevel(mediumOnly, "low"), "medium");
+    assert.equal(resolveCandidateThinkingLevel(opusMax, "off"), "off");
+    assert.equal(resolveCandidateThinkingLevel(openaiCompletionsModel, "max"), "off");
+
+    // End-to-end router check: requesting "max" across fallback chain resolves max -> xhigh -> high
+    const config = buildConfig();
+    config.groups.coding!.models = [
+      "anthropic/claude-opus-4-6",
+      "openai/gpt-5.2-codex",
+      "google/gemini-2.5-pro",
+    ];
+    const observedReasonings: Array<{ key: string; reasoning: unknown }> = [];
+    const router = createGroupStreamRouter({
+      getConfig: () => config,
+      getRegistry: () => buildRegistry([opusMax, codexXhigh, geminiStandard]),
+      circuitBreaker: new ModelCircuitBreaker(),
+      createEventStream: createLocalEventStream,
+      streamSimple: (model, _ctx, opts) => {
+        observedReasonings.push({
+          key: `${model.provider}/${model.id}`,
+          reasoning: opts?.reasoning,
+        });
+        if (model.provider === "google") return successfulStream(model);
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          const err = makeAssistantMessage(model, "", "error", "HTTP 503");
+          s.push({ type: "error", reason: "error", error: err });
+          s.end(err);
+        });
+        return s;
+      },
+    });
+
+    const stream = router(virtualCodingModel, { messages: [] }, { reasoning: "max" });
+    await collectEvents(stream);
+    const result = await stream.result();
+
+    assert.equal(result.stopReason, "stop");
+    assert.deepEqual(observedReasonings, [
+      { key: "anthropic/claude-opus-4-6", reasoning: "max" },
+      { key: "openai/gpt-5.2-codex", reasoning: "xhigh" },
+      { key: "google/gemini-2.5-pro", reasoning: "high" },
+    ]);
   });
 });

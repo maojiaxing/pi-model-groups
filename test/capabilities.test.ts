@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  VIRTUAL_GROUP_THINKING_LEVEL_MAP,
   aggregateGroupModel,
   buildProviderModels,
   resolveGroupCandidates,
 } from "../src/capabilities.js";
 import { VIRTUAL_PROVIDER_API, createDefaultConfig } from "../src/config.js";
+import { getModelSupportedThinkingLevels } from "../src/router.js";
 import type { ModelLike, ModelRegistryLike } from "../src/types.js";
 
 function createMockRegistry(models: ModelLike[]): ModelRegistryLike {
@@ -77,7 +79,16 @@ describe("virtual model capability aggregation", () => {
     assert.equal(mixed.api, VIRTUAL_PROVIDER_API);
     assert.equal(mixed.contextWindow, 128_000); // min(200k, 128k, 1M)
     assert.equal(mixed.maxTokens, 16_384); // min(64k, 16384, 32768)
-    assert.equal(mixed.reasoning, false); // every(true, true, false) => false
+    assert.equal(mixed.reasoning, true); // some(true, true, false) => true
+    assert.deepEqual(mixed.thinkingLevelMap, VIRTUAL_GROUP_THINKING_LEVEL_MAP);
+    assert.deepEqual(
+      getModelSupportedThinkingLevels({
+        ...mixed,
+        api: VIRTUAL_PROVIDER_API,
+        provider: "group",
+      }),
+      ["off", "low", "medium", "high", "max"],
+    );
     assert.deepEqual(mixed.input, ["text"]); // ["text","image"] ∩ ["text"] ∩ ["text","image"]
 
     const reasoningOnly = aggregateGroupModel(
@@ -85,7 +96,7 @@ describe("virtual model capability aggregation", () => {
       config,
       registry,
     );
-    assert.equal(reasoningOnly.reasoning, true); // every(true, true) => true
+    assert.equal(reasoningOnly.reasoning, true);
     assert.equal(reasoningOnly.contextWindow, 128_000);
     assert.equal(reasoningOnly.maxTokens, 16_384);
   });
@@ -192,11 +203,11 @@ describe("virtual model capability aggregation", () => {
         "openai/gpt-4.1-mini",
       ],
     );
-    // Conservative aggregation across all regex & bare-ID matched models
+    // Conservative aggregation for context/tokens/input; reasoning enabled if any candidate supports it
     const aggregated = aggregateGroupModel(config.groups.smart!, config, registry);
     assert.equal(aggregated.contextWindow, 128_000);
     assert.equal(aggregated.maxTokens, 16_384);
-    assert.equal(aggregated.reasoning, false); // gpt-4.1-mini has reasoning: false
+    assert.equal(aggregated.reasoning, true);
     assert.deepEqual(aggregated.input, ["text"]);
 
     const scoped = resolveGroupCandidates(

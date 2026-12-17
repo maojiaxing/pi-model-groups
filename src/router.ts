@@ -20,7 +20,66 @@ import type {
   ModelRegistryLike,
   SimpleStreamOptionsLike,
   StreamSimpleFn,
+  ThinkingLevel,
 } from "./types.js";
+
+const ALL_THINKING_LEVELS: readonly ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/** Mirrors @earendil-works/pi-ai getSupportedThinkingLevels without a runtime dependency. */
+export function getModelSupportedThinkingLevels(model: ModelLike): ThinkingLevel[] {
+  if (!model.reasoning) return ["off"];
+  return ALL_THINKING_LEVELS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level];
+    if (mapped === null) return false;
+    if (level === "xhigh" || level === "max") return mapped !== undefined;
+    return true;
+  });
+}
+
+/**
+ * Matches the requested thinking level against a candidate model:
+ * exact match first, otherwise search downward (high -> low) to the highest
+ * supported non-off level, falling back to the nearest higher level if none below.
+ */
+export function resolveCandidateThinkingLevel(
+  model: ModelLike,
+  requested: string | undefined,
+): ThinkingLevel | undefined {
+  if (!requested) return undefined;
+  if (!model.reasoning || requested === "off") return "off";
+
+  const available = getModelSupportedThinkingLevels(model);
+  if (available.includes(requested as ThinkingLevel)) {
+    return requested as ThinkingLevel;
+  }
+
+  const requestedIndex = ALL_THINKING_LEVELS.indexOf(requested as ThinkingLevel);
+  if (requestedIndex === -1) {
+    return available[available.length - 1] ?? "off";
+  }
+
+  // Stop at index 1 ("minimal") so an explicit thinking request never silently degrades to "off"
+  // when the model supports other thinking levels.
+  for (let i = requestedIndex - 1; i >= 1; i--) {
+    const candidate = ALL_THINKING_LEVELS[i]!;
+    if (available.includes(candidate)) return candidate;
+  }
+
+  for (let i = requestedIndex + 1; i < ALL_THINKING_LEVELS.length; i++) {
+    const candidate = ALL_THINKING_LEVELS[i]!;
+    if (available.includes(candidate)) return candidate;
+  }
+
+  return "off";
+}
 
 export interface RouteFallbackInfo {
   groupId: string;
@@ -266,10 +325,11 @@ function buildCandidateOptions(
       : options && Object.prototype.hasOwnProperty.call(options, "reasoning")
         ? "off"
         : sessionThinkingLevel ?? groupThinkingLevel;
-  if (!model.reasoning || requestedThinking === "off") {
+  const resolvedThinking = resolveCandidateThinkingLevel(model, requestedThinking);
+  if (!resolvedThinking || resolvedThinking === "off") {
     delete safe.reasoning;
-  } else if (requestedThinking !== undefined) {
-    safe.reasoning = requestedThinking;
+  } else {
+    safe.reasoning = resolvedThinking;
   }
   return safe;
 }

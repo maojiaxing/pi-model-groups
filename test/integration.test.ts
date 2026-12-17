@@ -846,4 +846,125 @@ describe("pi-model-groups full extension integration", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("replaces an idle RuntimeHub on /reload so freshly loaded module code takes effect", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-model-groups-reload-"));
+    const configPath = path.join(dir, "model-groups.json");
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        provider: "pokemon",
+        groups: {
+          pikachu: {
+            name: "Pikachu",
+            models: ["anthropic/claude-sonnet-4-5"],
+          },
+        },
+      }),
+      "utf-8",
+    );
+
+    const anthropic = makeModel("anthropic", "claude-sonnet-4-5", "anthropic-messages");
+    const sharedModelRuntime = { id: "reload-runtime" };
+    const sharedProviders = new Map<string, ProviderConfigLike>();
+
+    const makeHost = () => {
+      const handlers = new Map<string, Array<(event: any, ctx: ExtensionContextLike) => unknown>>();
+      const pi: ExtensionAPILike = {
+        on(event, handler) {
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
+        registerProvider(name, cfg) {
+          sharedProviders.set(name, cfg);
+        },
+        unregisterProvider(name) {
+          sharedProviders.delete(name);
+        },
+      };
+      const ctx: ExtensionContextLike = {
+        hasUI: true,
+        modelRegistry: {
+          runtime: sharedModelRuntime,
+          find: (p, id) => (p === anthropic.provider && id === anthropic.id ? anthropic : undefined),
+          getAll: () => [anthropic],
+          getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
+        } as ModelRegistryLike & { runtime: object },
+        ui: { notify: () => {}, setStatus: () => {} },
+      };
+      return {
+        pi,
+        emit: (name: string) => {
+          for (const fn of handlers.get(name) ?? []) fn({}, ctx);
+        },
+      };
+    };
+
+    const calls: string[] = [];
+    const beforeReload = makeHost();
+    const ctrl1 = registerPiModelGroupsExtension(beforeReload.pi, {
+      configPath,
+      enableWatcher: false,
+      createEventStream: createLocalEventStream,
+      streamSimple: (model) => {
+        calls.push("old");
+        const s = createLocalEventStream();
+        queueMicrotask(() => {
+          const done = makeMessage(model, "old", "stop");
+          s.push({ type: "done", reason: "stop", message: done });
+          s.end(done);
+        });
+        return s;
+      },
+    });
+
+    const afterReload = makeHost();
+    let ctrl2: ReturnType<typeof registerPiModelGroupsExtension> | undefined;
+    try {
+      beforeReload.emit("session_start");
+      // Simulate /reload: old extension shuts down on the same ModelRuntime
+      beforeReload.emit("session_shutdown");
+
+      ctrl2 = registerPiModelGroupsExtension(afterReload.pi, {
+        configPath,
+        enableWatcher: false,
+        createEventStream: createLocalEventStream,
+        streamSimple: (model) => {
+          calls.push("new");
+          const s = createLocalEventStream();
+          queueMicrotask(() => {
+            const done = makeMessage(model, "new", "stop");
+            s.push({ type: "done", reason: "stop", message: done });
+            s.end(done);
+          });
+          return s;
+        },
+      });
+      afterReload.emit("session_start");
+
+      const registered = sharedProviders.get("pokemon");
+      assert.ok(registered);
+      assert.deepEqual(registered.models?.[0]?.thinkingLevelMap, {
+        minimal: null,
+        xhigh: null,
+        max: "max",
+      });
+
+      const virtualModel: ModelLike = {
+        ...registered.models![0]!,
+        provider: "pokemon",
+        api: registered.api!,
+      };
+      const stream = registered.streamSimple!(virtualModel, { messages: [] });
+      for await (const _ of stream) { /* drain */ }
+      assert.equal((await stream.result()).stopReason, "stop");
+      assert.deepEqual(calls, ["new"]);
+    } finally {
+      ctrl1.dispose();
+      ctrl2?.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
